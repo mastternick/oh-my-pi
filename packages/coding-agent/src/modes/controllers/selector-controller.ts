@@ -7,23 +7,21 @@ import type { Component, OverlayHandle } from "@oh-my-pi/pi-tui";
 import { Loader, Spacer, Text } from "@oh-my-pi/pi-tui";
 import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
 import { appKey, editorKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
-import {
-	getAgentDbPath,
-	getAgentDir,
-	getProjectDir,
-	logger,
-	normalizePathForComparison,
-	sanitizeText,
-} from "@oh-my-pi/pi-utils";
+import { getAgentDbPath, getProjectDir, logger, normalizePathForComparison, sanitizeText } from "@oh-my-pi/pi-utils";
 import {
 	ADVISOR_DEFAULT_TOOL_NAMES,
+	addAdvisorInstance,
+	advisorReferencesRole,
 	discoverAdvisorConfigs,
+	loadPersonaCatalog,
 	loadWatchdogConfigFile,
+	type PersonaCatalogEntry,
+	removeAdvisorInstance,
 	resolveAdvisorConfigEditPath,
 	saveWatchdogConfigFile,
 } from "../../advisor";
 import { reset as resetCapabilities } from "../../capability";
-import type { AdvisorConfigScope } from "@oh-my-pi/pi-tui/overlays/advisor-config";
+import type { AdvisorConfigScope, WatchdogConfigDoc } from "@oh-my-pi/pi-tui/overlays/advisor-config";
 import { showGitOverlay } from "../../cli/git-tui";
 import { formatLoginIdentity } from "../../cli/oauth-terminal";
 import {
@@ -36,7 +34,7 @@ import {
 } from "../../config/model-presets";
 import { resolveAdvisorRoleSelection, resolveModelRoleValue } from "../../config/model-resolver";
 import { formatModelSelectorValue } from "@oh-my-pi/pi-tui/overlays/model-selector";
-import { getRoleAgentUsage, getRoleInfo } from "../../config/model-roles";
+import { getKnownRoleIds, getRoleAgentUsage, getRoleInfo, roleReferencedBySelector } from "../../config/model-roles";
 import { settings } from "../../config/settings";
 import { createSettingsHost } from "../../config/settings-ui";
 import { createPluginSettingsHost } from "../../extensibility/plugins/settings-host";
@@ -192,6 +190,10 @@ export class SelectorController {
 	 * focuses it instead of stacking another menu on top.
 	 */
 	#openMenus = new Map<MenuKind, OpenMenu>();
+
+	/** Personas loaded for the open model hub; `a` on `advisor` lists these. */
+	#personaCatalog = new Map<string, PersonaCatalogEntry>();
+	#personaCatalogWarningShown = false;
 
 	constructor(private ctx: InteractiveModeContext) {}
 	/**
@@ -477,7 +479,7 @@ export class SelectorController {
 
 	showAdvisorConfigure(): void {
 		const cwd = this.ctx.sessionManager.getCwd();
-		const agentDir = getAgentDir() ?? getProjectDir();
+		const agentDir = this.ctx.settings.getAgentDir();
 		const initialScope: AdvisorConfigScope = "project";
 		void (async () => {
 			// "Project" scope edits the repo-root WATCHDOG.yml (the project-level file
@@ -527,19 +529,7 @@ export class SelectorController {
 			const overlay = new AdvisorConfigOverlayComponent(this.ctx.ui, deps, initialScope, initialDoc, {
 				loadDoc: async scope => loadWatchdogConfigFile(await resolveAdvisorConfigEditPath(scope, dirs)),
 				save: async (scope, doc) => {
-					await saveWatchdogConfigFile(await resolveAdvisorConfigEditPath(scope, dirs), doc);
-					// Re-discover the merged roster (project + user) so the live advisors
-					// reflect cross-level precedence, not just the edited file.
-					const discovered = await discoverAdvisorConfigs(cwd, agentDir);
-					const count = this.ctx.session.applyAdvisorConfigs(
-						discovered.advisors,
-						discovered.sharedInstructions,
-						discovered.sharedMaxNotesPerUpdate,
-					);
-					this.ctx.statusLine.invalidate();
-					if (discovered.warnings.length > 0) {
-						this.ctx.showWarning(`WATCHDOG.yml: ${sanitizeDisplayWarnings(discovered.warnings).join("; ")}`);
-					}
+					const count = await this.#saveAdvisorDocAndApply(scope, doc, dirs, cwd, agentDir);
 					this.ctx.showStatus(
 						count > 0
 							? `Saved ${scope} WATCHDOG.yml — ${count} advisor${count === 1 ? "" : "s"} active.`
@@ -907,6 +897,133 @@ export class SelectorController {
 	}
 
 	/**
+	 * Save one editable `WATCHDOG.yml`, rediscover the merged roster, and apply it
+	 * live. Shared by `/advisor configure` and the hub's add/remove actions so the
+	 * save → rediscover → apply → status/warning sequence exists once.
+	 */
+	async #saveAdvisorDocAndApply(
+		scope: AdvisorConfigScope,
+		doc: WatchdogConfigDoc,
+		dirs: { projectDir: string; agentDir: string },
+		cwd: string,
+		agentDir: string,
+	): Promise<number> {
+		await saveWatchdogConfigFile(await resolveAdvisorConfigEditPath(scope, dirs), doc);
+		// Re-discover the merged roster (project + user) so the live advisors
+		// reflect cross-level precedence, not just the edited file.
+		const discovered = await discoverAdvisorConfigs(cwd, agentDir);
+		const count = this.ctx.session.applyAdvisorConfigs(
+			discovered.advisors,
+			discovered.sharedInstructions,
+			discovered.sharedMaxNotesPerUpdate,
+		);
+		this.ctx.statusLine.invalidate();
+		if (discovered.warnings.length > 0) {
+			this.ctx.showWarning(`WATCHDOG.yml: ${sanitizeDisplayWarnings(discovered.warnings).join("; ")}`);
+		}
+		this.ctx.ui.requestRender();
+		return count;
+	}
+
+	/** Load the persona catalog for the open hub; a missing/invalid file warns once and offers no templates. */
+	#loadPersonasForHub(hub: ModelHubComponent): void {
+		const agentDir = this.ctx.settings.getAgentDir();
+		void loadPersonaCatalog(agentDir)
+			.then(result => {
+				this.#personaCatalog = new Map(result.entries.map(entry => [entry.slug, entry]));
+				if (result.warnings.length > 0 && !this.#personaCatalogWarningShown) {
+					this.#personaCatalogWarningShown = true;
+					this.ctx.showWarning(`Personas: ${sanitizeDisplayWarnings(result.warnings).join("; ")}`);
+				}
+				hub.refreshAfterExternalMutation();
+			})
+			.catch(error => {
+				logger.warn("Persona catalog load failed", { error: String(error) });
+				hub.refreshAfterExternalMutation();
+			});
+	}
+
+	/**
+	 * Persist or clear an `advisor-*` child role through the same storage rule as
+	 * hub role rows: `modelRoleStorage: project` (preset-marked projects) keeps the
+	 * write in the project layer, otherwise it goes to the global layer. Removal
+	 * also clears a global pin, which would become effective again as soon as the
+	 * project key is gone.
+	 */
+	#writeAdvisorChildRole(roleId: string, value: string | undefined): void {
+		if (cfgModelRoleStorage.get(this.ctx.settings) !== "project") {
+			this.ctx.settings.setModelRole(roleId, value);
+			return;
+		}
+		if (value !== undefined) {
+			this.ctx.settings.setProjectModelRole(roleId, value);
+			return;
+		}
+		this.ctx.settings.clearProjectModelRole(roleId);
+		if (this.ctx.settings.getGlobalModelRole(roleId) !== undefined) {
+			this.ctx.settings.setModelRole(roleId, undefined);
+		}
+	}
+
+	/** `a` on `advisor`: append one user-level instance and write its backing role. */
+	async #addAdvisorInstance(
+		slug: string,
+		dirs: { projectDir: string; agentDir: string },
+		cwd: string,
+		agentDir: string,
+	): Promise<string> {
+		const template =
+			this.#personaCatalog.get(slug) ??
+			(await loadPersonaCatalog(agentDir)).entries.find(entry => entry.slug === slug);
+		if (!template) throw new Error(`Unknown persona: ${slug}`);
+		const doc = await loadWatchdogConfigFile(await resolveAdvisorConfigEditPath("user", dirs));
+		const used = new Set(getKnownRoleIds(this.ctx.settings));
+		for (const advisor of doc.advisors) {
+			for (const selector of (advisor.model ?? "").split(",")) {
+				const role = roleReferencedBySelector(selector.trim());
+				if (role) used.add(role);
+			}
+		}
+		const added = addAdvisorInstance(doc, template, used);
+		await this.#saveAdvisorDocAndApply("user", added.doc, dirs, cwd, agentDir);
+		// The entry is durable first; a failed role write then leaves an entry whose
+		// model chain still resolves through its `@advisor` fallback.
+		this.#writeAdvisorChildRole(added.roleId, "@advisor");
+		this.ctx.showStatus(
+			`${added.name} added — active in this session; other open sessions pick it up after restart.`,
+		);
+		return added.roleId;
+	}
+
+	/** `x` confirmation on an inheriting `advisor-*` child: remove its entry and role. */
+	async #removeAdvisorInstance(
+		roleId: string,
+		dirs: { projectDir: string; agentDir: string },
+		cwd: string,
+		agentDir: string,
+	): Promise<void> {
+		const doc = await loadWatchdogConfigFile(await resolveAdvisorConfigEditPath("user", dirs));
+		const result = removeAdvisorInstance(doc, roleId);
+		if (result.kind === "last-advisor") {
+			this.ctx.showStatus("Last advisor — use /advisor off to stop advisors.");
+			return;
+		}
+		if (result.kind === "not-found") {
+			const projectDoc = await loadWatchdogConfigFile(await resolveAdvisorConfigEditPath("project", dirs));
+			if (projectDoc.advisors.some(advisor => advisorReferencesRole(advisor, roleId))) {
+				this.ctx.showStatus("This advisor is defined in the project WATCHDOG.yml — edit that file to remove it.");
+				return;
+			}
+			throw new Error(`No WATCHDOG.yml entry references ${roleId}`);
+		}
+		await this.#saveAdvisorDocAndApply("user", result.doc, dirs, cwd, agentDir);
+		this.#writeAdvisorChildRole(roleId, undefined);
+		this.ctx.showStatus(
+			`${result.advisor.name} removed — active in this session; other open sessions pick it up after restart.`,
+		);
+	}
+
+	/**
 	 * Fullscreen model hub on the alternate screen (the /settings idiom): the
 	 * overlay enables mouse tracking for its lifetime and the transcript stays
 	 * untouched underneath. `initialProviderId` preselects a provider's sidebar
@@ -937,6 +1054,18 @@ export class SelectorController {
 				this.ctx.ui.requestRender();
 			})
 			.catch(error => logger.warn("Agent discovery for model hub failed", { error: String(error) }));
+		// Advisor add/remove edits the user WATCHDOG.yml and the configured model-role
+		// layer (`setModelRole` redirects to project in preset-marked projects); project
+		// discovery still needs the repo root to report project-only entries accurately.
+		const cwd = this.ctx.sessionManager.getCwd();
+		const agentDir = this.ctx.settings.getAgentDir();
+		let projectDir = cwd;
+		try {
+			projectDir = vcs.repo(cwd)?.root() ?? cwd;
+		} catch {
+			projectDir = cwd;
+		}
+		const advisorDirs = { projectDir, agentDir };
 		const hub = new ModelHubComponent(
 			this.ctx.ui,
 			createModelBrowserSource(
@@ -1198,6 +1327,27 @@ export class SelectorController {
 						input,
 						this.ctx.session.modelRegistry.contextWindowTiers(model),
 					),
+				listChildTemplates: parent =>
+					parent === "advisor"
+						? [...this.#personaCatalog.values()].map(entry => ({
+								id: entry.slug,
+								label: entry.label,
+								...(entry.description ? { description: entry.description } : {}),
+							}))
+						: [],
+				onAddChildRole: (parent, templateId) => {
+					const fail = (error: unknown): never => {
+						this.ctx.showError(error instanceof Error ? error.message : String(error));
+						throw error;
+					};
+					if (parent !== "advisor") return fail(new Error(`Cannot add a child to ${parent}`));
+					return this.#addAdvisorInstance(templateId, advisorDirs, cwd, agentDir).catch(fail);
+				},
+				onRemoveChildRole: role =>
+					this.#removeAdvisorInstance(role, advisorDirs, cwd, agentDir).catch(error => {
+						this.ctx.showError(error instanceof Error ? error.message : String(error));
+						throw error;
+					}),
 				onSavePreset: name => {
 					try {
 						saveModelPreset(this.ctx.settings, name);
@@ -1231,6 +1381,7 @@ export class SelectorController {
 					: undefined,
 			},
 		);
+		this.#loadPersonasForHub(hub);
 		const menu = this.#claimMenu("model-hub");
 		this.#mountMenu(menu, hub, () => this.#showFullscreenMenu(hub));
 	}

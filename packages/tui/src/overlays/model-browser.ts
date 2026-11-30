@@ -129,6 +129,8 @@ export interface ModelBrowserRoleInfo {
 	parent?: string;
 	/** `false` omits this role's compaction sub-row in the model hub. */
 	compactionRow?: false;
+	/** Parent roles whose children may be removed from the hub (`x` on a child that already inherits). */
+	removable?: boolean;
 	section: "chat" | "kind";
 	accepts(model: Model): boolean;
 }

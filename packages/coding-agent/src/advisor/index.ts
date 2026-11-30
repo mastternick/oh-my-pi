@@ -3,6 +3,7 @@ export type { AdvisorConfig, AdvisorConfigScope, WatchdogConfigDoc } from "@oh-m
 export * from "./config";
 export * from "./emission-guard";
 export * from "./loop-guard";
+export * from "./personas";
 export * from "./runtime";
 export * from "./transcript-recorder";
 export * from "./watchdog";

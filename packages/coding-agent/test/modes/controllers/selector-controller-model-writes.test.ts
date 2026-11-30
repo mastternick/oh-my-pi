@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as path from "node:path";
+import * as fsp from "node:fs/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -14,6 +15,9 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as modelHubModule from "@oh-my-pi/pi-tui/overlays/model-hub";
 import * as modelPickerModule from "@oh-my-pi/pi-tui/overlays/model-picker";
+import * as advisorConfigModule from "@oh-my-pi/pi-tui/overlays/advisor-config";
+import type { WatchdogConfigDoc } from "@oh-my-pi/pi-tui/overlays/advisor-config";
+import { discoverAdvisorConfigs, loadWatchdogConfigFile, serializeWatchdogConfig } from "../../../src/advisor";
 import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
@@ -21,6 +25,8 @@ import { createInteractiveModeContext } from "../../helpers/interactive-mode-con
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../../helpers/settings-test-state";
 
 const model = (id: string) => getBundledModel("anthropic", id) as Model;
+/** Status/error reporters the controller receives from the interactive context. */
+type DisplayMock = Mock<(...args: unknown[]) => void>;
 
 // Writes made through the model hub and the session-only picker, driven through the controller's real callbacks.
 describe("SelectorController model selector writes", () => {
@@ -49,26 +55,32 @@ describe("SelectorController model selector writes", () => {
 		tempDir.removeSync();
 	});
 
-	function start(settings: Settings, initial: Model): { controller: SelectorController; showError: () => unknown } {
+	function start(
+		settings: Settings,
+		initial: Model,
+	): { controller: SelectorController; showError: DisplayMock; showStatus: DisplayMock } {
 		const live = new AgentSession({
 			agent: new Agent({ initialState: { model: initial, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.inMemory(),
+			sessionManager: SessionManager.inMemory(settings.getCwd()),
 			settings,
 			modelRegistry: new ModelRegistry(authStorage),
 			obfuscator: new SecretObfuscator([]),
 		});
 		session = live;
 		const showError = vi.fn();
+		const showStatus = vi.fn();
 		const controller = new SelectorController(
 			createInteractiveModeContext({
 				session: live,
+				sessionManager: live.sessionManager,
 				settings,
 				ui: { showOverlay: () => ({ hide: () => {}, setHidden: () => {}, isHidden: () => false }) },
 				keybindings: { getKeys: () => [], getDisplayString: () => "" },
 				showError,
+				showStatus,
 			}),
 		);
-		return { controller, showError };
+		return { controller, showError, showStatus };
 	}
 
 	function openModelHub(controller: SelectorController): modelHubModule.ModelHubCallbacks {
@@ -99,6 +111,36 @@ describe("SelectorController model selector writes", () => {
 		controller.showModelSelector({ temporaryOnly: true });
 		if (!opened) throw new Error("model picker was not opened");
 		return opened;
+	}
+
+	/** Yield to the event loop until `check` holds; no fixed wall-clock delay. */
+	async function waitUntil(check: () => boolean, message: string): Promise<void> {
+		for (let attempt = 0; attempt < 50; attempt++) {
+			if (check()) return;
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setImmediate(resolve);
+			await promise;
+		}
+		if (!check()) throw new Error(message);
+	}
+
+	async function writePersonaCatalog(agentDir: string): Promise<void> {
+		await Bun.write(
+			path.join(agentDir, "personas", "catalog.yml"),
+			[
+				"defaults:",
+				"  reviewMode: agent-end",
+				"  tools: [read, grep, glob]",
+				"personas:",
+				"  - slug: critic",
+				"    label: Constructive critic",
+				"    defaults:",
+				"      reviewMode: turn",
+				"      reviewInterval: 3",
+				"  - slug: security",
+				"    label: Security adversary",
+			].join("\n"),
+		);
 	}
 
 	it("shows and keeps the session's own level on its current model, not its role's", async () => {
@@ -212,6 +254,167 @@ describe("SelectorController model selector writes", () => {
 		controller.showModelSelector();
 
 		expect(await refreshed.promise).toBe(1_050_000);
+		expect(showError).not.toHaveBeenCalled();
+	});
+
+	it("adds a persona as a user advisor, writes its role, and applies it live", async () => {
+		const agentDir = tempDir.join("agent");
+		await writePersonaCatalog(agentDir);
+		const settings = await Settings.init({ agentDir, cwd: tempDir.path() });
+		const { controller, showError, showStatus } = start(settings, model("claude-sonnet-4-5"));
+		const apply = vi.spyOn(session!, "applyAdvisorConfigs");
+		const callbacks = openModelHub(controller);
+
+		expect(await callbacks.onAddChildRole?.("advisor", "critic")).toBe("advisor-critic");
+		expect(await callbacks.onAddChildRole?.("advisor", "critic")).toBe("advisor-critic-2");
+
+		const doc = await loadWatchdogConfigFile(path.join(agentDir, "WATCHDOG.yml"));
+		expect(doc.advisors.map(advisor => advisor.name)).toEqual(["Constructive critic", "Constructive critic 2"]);
+		expect(doc.advisors[0]?.model).toBe("@advisor-critic, @advisor");
+		expect(doc.advisors[0]?.instructions).toBe("@personas/critic.md");
+		expect(doc.advisors[0]?.reviewInterval).toBe(3);
+		expect(settings.getModelRole("advisor-critic")).toBe("@advisor");
+		expect(settings.getModelRole("advisor-critic-2")).toBe("@advisor");
+		expect(apply).toHaveBeenCalledTimes(2);
+		expect(showError).not.toHaveBeenCalled();
+		expect(showStatus.mock.calls.flat().join("\n")).toContain("active in this session");
+	});
+
+	it("removes an inheriting advisor but refuses the last one", async () => {
+		const agentDir = tempDir.join("agent");
+		const watchdogFile = path.join(agentDir, "WATCHDOG.yml");
+		await writePersonaCatalog(agentDir);
+		const settings = await Settings.init({ agentDir, cwd: tempDir.path() });
+		const { controller, showError, showStatus } = start(settings, model("claude-sonnet-4-5"));
+		const callbacks = openModelHub(controller);
+		await callbacks.onAddChildRole?.("advisor", "critic");
+		await callbacks.onAddChildRole?.("advisor", "critic");
+
+		await callbacks.onRemoveChildRole?.("advisor-critic-2");
+		expect(settings.getModelRole("advisor-critic-2")).toBeUndefined();
+		const remaining = await loadWatchdogConfigFile(watchdogFile);
+		expect(remaining.advisors.map(advisor => advisor.name)).toEqual(["Constructive critic"]);
+		// The `@personas` import is still the instructions value: a remove never inlines it.
+		expect(remaining.advisors[0]?.instructions).toBe("@personas/critic.md");
+		expect(serializeWatchdogConfig(remaining)).not.toContain("You are a constructive critic");
+		expect(showStatus.mock.calls.flat().join("\n")).toContain("active in this session");
+
+		await callbacks.onRemoveChildRole?.("advisor-critic");
+		expect(showStatus.mock.calls.flat().join("\n")).toContain("Last advisor — use /advisor off to stop advisors.");
+		// The file must survive: an empty doc would delete it and revive the legacy advisor.
+		expect(await Bun.file(watchdogFile).exists()).toBe(true);
+		expect((await loadWatchdogConfigFile(watchdogFile)).advisors.map(advisor => advisor.name)).toEqual([
+			"Constructive critic",
+		]);
+		expect(settings.getModelRole("advisor-critic")).toBe("@advisor");
+		const rediscovered = await discoverAdvisorConfigs(tempDir.path(), agentDir);
+		expect(rediscovered.advisors.map(advisor => advisor.name)).toEqual(["Constructive critic"]);
+		expect(showError).not.toHaveBeenCalled();
+	});
+
+	it("leaves the role unwritten when the user WATCHDOG save fails", async () => {
+		const agentDir = tempDir.join("agent");
+		await writePersonaCatalog(agentDir);
+		// A directory where WATCHDOG.yml belongs makes Bun.write fail, so the entry is never durable.
+		await fsp.mkdir(path.join(agentDir, "WATCHDOG.yml"), { recursive: true });
+		const settings = await Settings.init({ agentDir, cwd: tempDir.path() });
+		const { controller, showError, showStatus } = start(settings, model("claude-sonnet-4-5"));
+		const callbacks = openModelHub(controller);
+		const add = callbacks.onAddChildRole;
+		if (!add) throw new Error("model hub did not expose onAddChildRole");
+
+		await expect(add("advisor", "critic")).rejects.toThrow();
+		expect(showError).toHaveBeenCalledTimes(1);
+		expect(String(showError.mock.calls[0]?.[0])).not.toBe("");
+		expect(settings.getModelRole("advisor-critic")).toBeUndefined();
+		expect(showStatus.mock.calls.flat().join("\n")).not.toContain("added");
+	});
+
+	it("surfaces a failed advisor removal in the UI and keeps the role", async () => {
+		const agentDir = tempDir.join("agent");
+		const settings = await Settings.init({ agentDir, cwd: tempDir.path() });
+		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
+		const callbacks = openModelHub(controller);
+		const remove = callbacks.onRemoveChildRole;
+		if (!remove) throw new Error("model hub did not expose onRemoveChildRole");
+
+		await expect(remove("advisor-ghost")).rejects.toThrow(/No WATCHDOG\.yml entry references advisor-ghost/);
+		expect(showError).toHaveBeenCalledTimes(1);
+		expect(String(showError.mock.calls[0]?.[0])).toContain("No WATCHDOG.yml entry references advisor-ghost");
+	});
+
+	it("clears a shadowing global advisor role when project storage removes the child", async () => {
+		const agentDir = tempDir.join("agent");
+		await writePersonaCatalog(agentDir);
+		const settings = await Settings.init({
+			agentDir,
+			cwd: tempDir.path(),
+			overrides: { modelRoleStorage: "project" },
+		});
+		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
+		const callbacks = openModelHub(controller);
+		await callbacks.onAddChildRole?.("advisor", "critic");
+		await callbacks.onAddChildRole?.("advisor", "critic");
+
+		// Add keeps the hub's layer rule: the project layer, not global.
+		expect(settings.getProjectModelRole("advisor-critic-2")).toBe("@advisor");
+		expect(settings.getGlobalModelRole("advisor-critic-2")).toBeUndefined();
+		// A global pin that a project key currently shadows.
+		settings.setModelRole("advisor-critic-2", "@advisor");
+		expect(settings.getGlobalModelRole("advisor-critic-2")).toBe("@advisor");
+
+		await callbacks.onRemoveChildRole?.("advisor-critic-2");
+
+		expect(settings.getProjectModelRole("advisor-critic-2")).toBeUndefined();
+		expect(settings.getGlobalModelRole("advisor-critic-2")).toBeUndefined();
+		expect(settings.getModelRole("advisor-critic-2")).toBeUndefined();
+		expect(
+			(await loadWatchdogConfigFile(path.join(agentDir, "WATCHDOG.yml"))).advisors.map(advisor => advisor.name),
+		).toEqual(["Constructive critic"]);
+		expect(showError).not.toHaveBeenCalled();
+	});
+
+	it("leaves an advisor defined only in the project WATCHDOG.yml alone", async () => {
+		const agentDir = tempDir.join("agent");
+		const projectFile = tempDir.join("WATCHDOG.yml");
+		const settings = await Settings.init({ agentDir, cwd: tempDir.path() });
+		const { controller, showError, showStatus } = start(settings, model("claude-sonnet-4-5"));
+		const projectDoc: WatchdogConfigDoc = {
+			advisors: [
+				{ name: "Security adversary", model: "@advisor-security, @advisor", instructions: "@personas/security.md" },
+			],
+		};
+		await Bun.write(projectFile, serializeWatchdogConfig(projectDoc));
+		const apply = vi.spyOn(session!, "applyAdvisorConfigs");
+		const callbacks = openModelHub(controller);
+
+		await callbacks.onRemoveChildRole?.("advisor-security");
+
+		expect(showStatus.mock.calls.flat().join("\n")).toContain("project WATCHDOG.yml");
+		expect(apply).not.toHaveBeenCalled();
+		expect((await loadWatchdogConfigFile(projectFile)).advisors).toEqual(projectDoc.advisors);
+		expect(await Bun.file(path.join(agentDir, "WATCHDOG.yml")).exists()).toBe(false);
+		expect(showError).not.toHaveBeenCalled();
+	});
+
+	it("keeps /advisor configure saves live through the shared save path", async () => {
+		const agentDir = tempDir.join("agent");
+		const settings = await Settings.init({ agentDir, cwd: tempDir.path() });
+		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
+		const apply = vi.spyOn(session!, "applyAdvisorConfigs");
+		let captured: advisorConfigModule.AdvisorConfigCallbacks | undefined;
+		vi.spyOn(advisorConfigModule, "AdvisorConfigOverlayComponent").mockImplementation(function (...args: unknown[]) {
+			captured = args[4] as advisorConfigModule.AdvisorConfigCallbacks;
+			return {} as never;
+		} as never);
+
+		controller.showAdvisorConfigure();
+		await waitUntil(() => captured !== undefined, "advisor configure overlay did not open");
+		const doc: WatchdogConfigDoc = { advisors: [{ name: "Critic", instructions: "@personas/critic.md" }] };
+		await captured!.save("user", doc);
+
+		expect(apply).toHaveBeenCalledTimes(1);
+		expect((await loadWatchdogConfigFile(path.join(agentDir, "WATCHDOG.yml"))).advisors).toEqual(doc.advisors);
 		expect(showError).not.toHaveBeenCalled();
 	});
 });

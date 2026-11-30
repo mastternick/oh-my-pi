@@ -299,6 +299,14 @@ export function getKnownRoleIds(settings: Settings): string[] {
 	return roles;
 }
 
+/** Parent roles whose `<parent>-<suffix>` children nest beneath them in the model hub. */
+const CHILD_PARENT_ROLES = ["mcp", "advisor"] as const;
+
+/** The known parent a role nests under (`mcp-lifeos` → `mcp`, `advisor-critic` → `advisor`), if any. */
+function childRoleParent(role: string): (typeof CHILD_PARENT_ROLES)[number] | undefined {
+	return CHILD_PARENT_ROLES.find(parent => role.startsWith(`${parent}-`));
+}
+
 /**
  * Get role info for a role name (built-in or custom).
  * Configured metadata overrides built-in defaults when present.
@@ -307,10 +315,14 @@ export function getRoleInfo(role: string, settings: Settings): RoleInfo {
 	const builtIn = isModelRole(role) ? MODEL_ROLES[role] : undefined;
 	const configuredTags = cfgModelTags.get(settings);
 	const configured = Object.hasOwn(configuredTags, role) ? configuredTags[role] : undefined;
-	const isMcp = role === "mcp" || role.startsWith("mcp-");
-	// `mcp-<ns>` nests under the `mcp` parent; the hub shows it top-level when `mcp` is absent or hidden.
-	const parent = role.startsWith("mcp-") ? "mcp" : undefined;
-	const mcpFields = { ...(parent ? { parent } : {}), ...(isMcp ? { compactionRow: false as const } : {}) };
+	const parent = childRoleParent(role);
+	// Every child hides its compaction sub-row; the `mcp` parent hides its own, while
+	// `advisor` keeps one. Only `advisor` children are removable from the hub.
+	const childFields = {
+		...(parent ? { parent } : {}),
+		...(role === "mcp" || parent ? { compactionRow: false as const } : {}),
+		...(role === "advisor" ? { removable: true } : {}),
+	};
 
 	if (configured) {
 		const description = configured.description || builtIn?.description;
@@ -323,13 +335,13 @@ export function getRoleInfo(role: string, settings: Settings): RoleInfo {
 			descriptionSource: configured.description ? "modelTags" : description ? "built-in" : undefined,
 			accepts: builtIn?.accepts ?? acceptsChat,
 			section: builtIn?.section ?? "chat",
-			...mcpFields,
+			...childFields,
 		};
 	}
 
-	if (builtIn) return { ...builtIn, ...mcpFields, descriptionSource: "built-in" };
+	if (builtIn) return { ...builtIn, ...childFields, descriptionSource: "built-in" };
 
-	return { name: role, color: "muted", accepts: acceptsChat, section: "chat", ...mcpFields };
+	return { name: role, color: "muted", accepts: acceptsChat, section: "chat", ...childFields };
 }
 
 /** An agent whose `model` list references a role as `@<role>`. */

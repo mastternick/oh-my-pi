@@ -151,6 +151,13 @@ export interface ScopedModelItem {
 
 export type ModelRoleSelectionScope = "global" | "project";
 
+/** One addable child role a parent offers in the Roles view (`a`). */
+export interface ChildRoleTemplate {
+	id: string;
+	label: string;
+	description?: string;
+}
+
 export interface ModelHubCallbacks {
 	/** Persist a role assignment. */
 	onAssign: (
@@ -207,6 +214,12 @@ export interface ModelHubCallbacks {
 	 * typing; undefined for input that does not parse or fit.
 	 */
 	previewCompactionPoint?: (model: Model, input: string) => string | undefined;
+	/** Templates a parent role can add with `a`; absent or empty makes the key inert. */
+	listChildTemplates?: (parent: string) => readonly ChildRoleTemplate[];
+	/** Create a child instance from `templateId` and return its new role id so the cursor can land on it. */
+	onAddChildRole?: (parent: string, templateId: string) => Promise<string>;
+	/** Remove an inheriting child role; only offered when the parent's role info marks it `removable`. */
+	onRemoveChildRole?: (role: string) => Promise<void>;
 	onCancel: () => void;
 }
 
@@ -239,11 +252,22 @@ interface SidebarAnchor {
 }
 
 interface StripChip extends HubStripChip<
-	"assign" | "unassign" | "fallback" | "fallbackModel" | "fallbackProvider" | "scope" | "thinking"
+	| "assign"
+	| "unassign"
+	| "fallback"
+	| "fallbackModel"
+	| "fallbackProvider"
+	| "scope"
+	| "thinking"
+	| "childTemplate"
+	| "removeChild"
+	| "keepChild"
 > {
 	role?: string;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	scope?: ModelRoleSelectionScope;
+	/** Template id of a child role the `a` strip adds. */
+	templateId?: string;
 }
 
 type StripState =
@@ -258,6 +282,17 @@ type StripState =
 			returnToRoles: boolean;
 			/** Thinking value already committed for this strip. */
 			initialThinkingLevel?: ConfiguredThinkingLevel;
+	  })
+	| (HubStripState<StripChip> & {
+			/** `a` on a parent or child row: every template, including ones already added. */
+			kind: "childTemplate";
+			parent: string;
+	  })
+	| (HubStripState<StripChip> & {
+			/** Confirmation before removing an inheriting child role. */
+			kind: "removeChild";
+			role: string;
+			parent: string;
 	  })
 	| {
 			/** Footer text input naming a new role, or saving a model preset. */
@@ -297,6 +332,7 @@ type RolesAction =
 	| "save"
 	| "nextPreset"
 	| "prevPreset"
+	| "addChild"
 	| "info";
 
 /** Printable keys of the Roles view and the command each runs. */
@@ -310,6 +346,7 @@ const ROLES_ACTION_KEYS: Record<string, RolesAction> = {
 	k: "compaction",
 	m: "compactor",
 	s: "save",
+	a: "addChild",
 	// Letter twins of ctrl+←/→, which macOS reserves for switching Spaces.
 	p: "nextPreset",
 	P: "prevPreset",
@@ -379,7 +416,9 @@ type RoleTab = (typeof ROLE_TABS)[number];
 
 /** Name a child role shows beneath its parent: `mcp-lifeos` under `mcp` reads `lifeos`. */
 function childRoleName(row: { role: string; parent: string }): string {
-	return row.role.slice(row.parent.length + 1);
+	const name = row.role.slice(row.parent.length + 1);
+	// Advisor instances number duplicates `critic-2`; show them by name instead.
+	return row.parent === "advisor" ? name.replace(/-(\d+)$/, " $1") : name;
 }
 
 /** Stable native list-item key of a Roles-view row. */
@@ -1449,6 +1488,107 @@ export class ModelHubComponent implements Component {
 		return !raw || raw === `@${parent}` ? "(itself)" : raw;
 	}
 
+	/** Addable child templates of `parent`; the hub shows `a` only when this is non-empty. */
+	#childTemplates(parent: string): readonly ChildRoleTemplate[] {
+		return this.#callbacks.listChildTemplates?.(parent) ?? [];
+	}
+
+	/** A pinned child has its own model; `x` first returns it to `(itself)`. */
+	#childRolePinned(role: string, parent: string): boolean {
+		const raw = this.#settings.getModelRole(role);
+		return !!raw && raw !== `@${parent}`;
+	}
+
+	/** An inheriting child can be removed only where the host marks its parent removable and supplies the callback. */
+	#childRoleRemovable(parent: string): boolean {
+		return this.#settings.getRoleInfo(parent).removable === true && this.#callbacks.onRemoveChildRole !== undefined;
+	}
+
+	/** The parent whose add list `row` should open, if any. */
+	#addChildParent(row: RolesRow | undefined): string | undefined {
+		const parent = row?.kind === "childRole" ? row.parent : row?.kind === "role" ? row.role : undefined;
+		if (!parent) return undefined;
+		return this.#childTemplates(parent).length > 0 ? parent : undefined;
+	}
+
+	/** `x` on a child row: reset a pin, or confirm removal of an already-inheriting removable child. */
+	#clearChildRole(role: string, parent: string): void {
+		// Non-removable children (mcp) keep the original reset-only behavior.
+		if (!this.#childRoleRemovable(parent)) {
+			this.#inheritParentRole(role, parent);
+			return;
+		}
+		if (this.#childRolePinned(role, parent)) {
+			this.#inheritParentRole(role, parent);
+			return;
+		}
+		this.#openRemoveChildStrip(role, parent);
+	}
+
+	/** Open the `a` strip: every template, including ones already added (duplicates get `-2`, `-3` ids). */
+	#openChildTemplateStrip(parent: string): void {
+		const chips: StripChip[] = this.#childTemplates(parent).map(template => ({
+			label: template.label,
+			styled: theme.fg("muted", template.label),
+			action: "childTemplate",
+			templateId: template.id,
+		}));
+		if (chips.length === 0) return;
+		this.#strip = { kind: "childTemplate", parent, chips, index: 0 };
+	}
+
+	/** Confirmation strip for removing an inheriting child role. */
+	#openRemoveChildStrip(role: string, parent: string): void {
+		const chips: StripChip[] = [
+			{ label: "Remove", styled: theme.fg("error", "Remove"), action: "removeChild" },
+			{ label: "Keep", styled: theme.fg("muted", "Keep"), action: "keepChild" },
+		];
+		this.#strip = { kind: "removeChild", role, parent, chips, index: 1 };
+	}
+
+	/** Close the strip, create the child, then land the cursor on its new row. */
+	#addChildRole(parent: string, templateId: string): void {
+		const add = this.#callbacks.onAddChildRole;
+		if (!add) return;
+		this.#strip = null;
+		this.#frame.chipRanges = [];
+		let added: string | undefined;
+		this.#finishAssignment(
+			add(parent, templateId).then(role => {
+				added = role;
+				return true;
+			}),
+			() => {
+				this.#refreshAfterMutation();
+				if (added) this.#focusChildRole(added);
+			},
+		);
+	}
+
+	/** Close the strip, remove the child, then leave the cursor on its nearest surviving row. */
+	#removeChildRole(role: string): void {
+		const remove = this.#callbacks.onRemoveChildRole;
+		if (!remove) return;
+		const index = this.#roleIndex;
+		this.#strip = null;
+		this.#frame.chipRanges = [];
+		this.#finishAssignment(
+			remove(role).then(() => true),
+			() => {
+				this.#refreshAfterMutation();
+				this.#roleIndex = Math.min(index, Math.max(0, this.#rolesRows.length - 1));
+			},
+		);
+	}
+
+	/** Put the Roles cursor on a child row after the list rebuilds. */
+	#focusChildRole(role: string): void {
+		const index = this.#rolesRows.findIndex(row => row.kind === "childRole" && row.role === role);
+		if (index >= 0) this.#roleIndex = index;
+		this.#setActiveEntry("roles");
+		this.#focus = "list";
+	}
+
 	/** `x` on a child row: persist `@<parent>` so the child inherits its parent's model (no-op without one). */
 	#inheritParentRole(role: string, parent: string): void {
 		const model = this.#roles[parent]?.model;
@@ -1734,6 +1874,17 @@ export class ModelHubComponent implements Component {
 		if (!strip || strip.kind === "name") return;
 		const chip = strip.chips[strip.index];
 		if (!chip) return;
+		if (strip.kind === "childTemplate") {
+			if (chip.action === "childTemplate" && chip.templateId) {
+				this.#addChildRole(strip.parent, chip.templateId);
+			}
+			return;
+		}
+		if (strip.kind === "removeChild") {
+			if (chip.action === "removeChild") this.#removeChildRole(strip.role);
+			else this.#closeStrip();
+			return;
+		}
 		switch (chip.action) {
 			case "assign":
 				if (chip.role) {
@@ -2694,9 +2845,14 @@ export class ModelHubComponent implements Component {
 				if (role) this.#unassignRole(role);
 				else if (row?.kind === "fallback") this.#removeFallback(row);
 				else if (row?.kind === "chainKey") this.#setFallbackChain(row.role, []);
-				else if (row?.kind === "childRole") this.#inheritParentRole(row.role, row.parent);
+				else if (row?.kind === "childRole") this.#clearChildRole(row.role, row.parent);
 				else if (row?.kind === "compaction" && row.compactor) this.#setCompactionModel(row.model, undefined);
 				return;
+			case "addChild": {
+				const parent = this.#addChildParent(row);
+				if (parent) this.#openChildTemplateStrip(parent);
+				return;
+			}
 			case "fallback":
 				if (row?.kind === "newFallback") this.#startAssignFallbackKey();
 				else if (row?.kind === "role" || row?.kind === "chainKey" || row?.kind === "fallback") {
@@ -3272,6 +3428,8 @@ export class ModelHubComponent implements Component {
 			}
 			if (strip.kind === "role") return `${leftRight} choose · ${enter} assign/clear · ${cancel} cancel`;
 			if (strip.kind === "scope") return `${leftRight} save scope · ${enter} choose · ${cancel} cancel`;
+			if (strip.kind === "childTemplate") return `${leftRight} choose · ${enter} add · ${cancel} cancel`;
+			if (strip.kind === "removeChild") return `${leftRight} choose · ${enter} confirm · ${cancel} keep`;
 			return `${leftRight} thinking level · ${enter} apply · ${cancel} keep`;
 		}
 		if (this.#assigning !== null) {
@@ -3306,8 +3464,15 @@ export class ModelHubComponent implements Component {
 					: "";
 			const compactor = this.#compactionSubject(row) ? ` · ${formatKeyHint("m")} compactor` : "";
 			if (row?.kind === "childRole") {
-				const inherit = this.#roles[row.parent]?.model ? ` · ${formatKeyHint("x")} use ${row.parent}` : "";
-				return `${upDown} rows · ${enter} assign${inherit} · ${left} providers`;
+				const pinned = this.#childRolePinned(row.role, row.parent);
+				const removable = this.#childRoleRemovable(row.parent);
+				const inherit =
+					(!removable || pinned) && this.#roles[row.parent]?.model
+						? ` · ${formatKeyHint("x")} use ${row.parent}`
+						: "";
+				const remove = removable && !pinned ? ` · ${formatKeyHint("x")} remove` : "";
+				const add = this.#childTemplates(row.parent).length > 0 ? ` · ${formatKeyHint("a")} add` : "";
+				return `${upDown} rows · ${enter} assign${inherit}${remove}${add} · ${left} providers`;
 			}
 			const infoHint = this.#rolesInfoRole(row) ? ` · ${formatKeyHint("i")} info` : "";
 			if (row?.kind === "compaction") {
@@ -3331,9 +3496,11 @@ export class ModelHubComponent implements Component {
 			// open — an assigned role whose model has thinking levels to offer.
 			const editable = row?.kind === "role" && this.#roleThinkingTarget(row.role) !== undefined;
 			const thinking = editable ? ` · ${formatKeyHint("t")} thinking` : "";
+			const addChild =
+				row?.kind === "role" && this.#childTemplates(row.role).length > 0 ? ` · ${formatKeyHint("a")} add` : "";
 			const savePreset = this.#callbacks.onSavePreset ? ` · ${formatKeyHint("s")} save preset` : "";
 			const switchPreset = this.#presets().names.length > 0 ? ` · ${formatKeyHints(["p", "shift+p"])} preset` : "";
-			return `${upDown} rows · ${enter} pick · ${formatKeyHint("f")} fallback · ${formatKeyHint("x")} clear${thinking}${infoHint}${compaction}${compactor} · ${formatKeyHint("c")} cycle${this.#reorderFooterHint(row)} · ${formatKeyHints(["shift+up", "shift+down"])} cycle order · ${formatKeyHint("n")} new${savePreset}${switchPreset}`;
+			return `${upDown} rows · ${enter} pick · ${formatKeyHint("f")} fallback · ${formatKeyHint("x")} clear${thinking}${addChild}${infoHint}${compaction}${compactor} · ${formatKeyHint("c")} cycle${this.#reorderFooterHint(row)} · ${formatKeyHints(["shift+up", "shift+down"])} cycle order · ${formatKeyHint("n")} new${savePreset}${switchPreset}`;
 		}
 		if (entry.kind === "provider" && entry.locked) {
 			return entry.oauth
@@ -3380,10 +3547,17 @@ export class ModelHubComponent implements Component {
 			return truncateToWidth(`${label} ${inputLine} ${hint}`, width);
 		}
 
-		const prefix =
-			strip.kind === "role"
-				? `${theme.fg("accent", strip.item.id)}${theme.fg("dim", " →")} `
-				: `${theme.fg(this.#settings.getRoleInfo(strip.role ?? "").color ?? "muted", (this.#settings.getRoleInfo(strip.role ?? "").tag ?? strip.role ?? "").toLowerCase())}${theme.fg("dim", ` · ${strip.item.id} →`)} `;
+		let prefix: string;
+		if (strip.kind === "role") {
+			prefix = `${theme.fg("accent", strip.item.id)}${theme.fg("dim", " →")} `;
+		} else if (strip.kind === "childTemplate") {
+			prefix = `${theme.fg("accent", strip.parent)}${theme.fg("dim", " add →")} `;
+		} else if (strip.kind === "removeChild") {
+			prefix = `${theme.fg("error", strip.role)}${theme.fg("dim", " remove?")} `;
+		} else {
+			const info = this.#settings.getRoleInfo(strip.role ?? "");
+			prefix = `${theme.fg(info.color ?? "muted", (info.tag ?? strip.role ?? "").toLowerCase())}${theme.fg("dim", ` · ${strip.item.id} →`)} `;
+		}
 
 		// Horizontal window: once the strip overflows, drop leading chips behind
 		// a dim ellipsis so the selected chip (plus one chip of lookahead when it
@@ -4084,13 +4258,22 @@ export class ModelHubComponent implements Component {
 								"enter",
 								{ primary: true },
 							)
-					: pickerAction(
-							"stripApply",
-							strip.kind === "thinking" ? "Apply" : strip.kind === "scope" ? "Save to scope" : "Assign / clear",
-							"enter",
-							{ primary: true },
-						);
-			return [apply, cancel(strip.kind === "thinking" ? "Keep" : "Cancel")];
+					: strip.kind === "childTemplate"
+						? pickerAction("stripApply", "Add child", "enter", { primary: true })
+						: strip.kind === "removeChild"
+							? pickerAction("stripApply", "Remove", "enter", { primary: true, danger: true })
+							: pickerAction(
+									"stripApply",
+									strip.kind === "thinking"
+										? "Apply"
+										: strip.kind === "scope"
+											? "Save to scope"
+											: "Assign / clear",
+									"enter",
+									{ primary: true },
+								);
+			const cancelLabel = strip.kind === "thinking" || strip.kind === "removeChild" ? "Keep" : "Cancel";
+			return [apply, cancel(cancelLabel)];
 		}
 		const refresh =
 			entry.kind === "provider" && !entry.locked ? pickerAction("refresh", "Refresh provider", "f5") : undefined;
@@ -4131,6 +4314,7 @@ export class ModelHubComponent implements Component {
 						assigned && !assigned.autoSelected ? roleAction("clear", "Clear", "x") : undefined,
 						this.#primarySwapTarget(row.role) ? roleAction("lower", "Swap with fallback", "f2") : undefined,
 						this.#roleThinkingTarget(row.role) ? roleAction("thinking", "Thinking", "t") : undefined,
+						this.#childTemplates(row.role).length > 0 ? roleAction("addChild", "Add child", "a") : undefined,
 						compaction,
 						this.#compactionSubject(row) ? roleAction("compactor", "Compaction model", "m") : undefined,
 						roleAction("cycle", this.#cycleOrder().includes(row.role) ? "Leave cycle" : "Add to cycle", "c"),
@@ -4161,10 +4345,20 @@ export class ModelHubComponent implements Component {
 						roleAction("clear", "Use itself", "x"),
 					);
 					break;
-				case "childRole":
+				case "childRole": {
+					const pinned = this.#childRolePinned(row.role, row.parent);
+					const removable = this.#childRoleRemovable(row.parent);
 					actions.push(roleAction("pick", "Assign", "enter", true));
-					if (this.#roles[row.parent]?.model) actions.push(roleAction("clear", `Inherit ${row.parent}`, "x"));
+					if ((!removable || pinned) && this.#roles[row.parent]?.model) {
+						actions.push(roleAction("clear", `Inherit ${row.parent}`, "x"));
+					} else if (removable && !pinned) {
+						actions.push(roleAction("clear", "Remove", "x"));
+					}
+					if (this.#childTemplates(row.parent).length > 0) {
+						actions.push(roleAction("addChild", "Add child", "a"));
+					}
 					break;
+				}
 				case "chainKey":
 					actions.push(roleAction("pick", "Add fallback", "enter", true), roleAction("clear", "Clear chain", "x"));
 					break;
@@ -4226,6 +4420,10 @@ export class ModelHubComponent implements Component {
 			label = keyStrip
 				? [span("New fallback chain", "muted")]
 				: [span("Assign ", "muted"), span(strip.item.id, "mono"), span(" to", "muted")];
+		} else if (strip.kind === "childTemplate") {
+			label = [span("Add to ", "muted"), span(strip.parent, "strong")];
+		} else if (strip.kind === "removeChild") {
+			label = [span("Remove ", "muted"), span(strip.role, "strong"), span("?", "muted")];
 		} else {
 			const info = this.#settings.getRoleInfo(strip.role ?? "");
 			const roleLabel = (info.tag ?? strip.role ?? "").toLowerCase();
@@ -4623,6 +4821,10 @@ export class ModelHubComponent implements Component {
 		let prefix: TspSpan[];
 		if (strip.kind === "role") {
 			prefix = [span(strip.item.id, "accent"), span(" →", "dim")];
+		} else if (strip.kind === "childTemplate") {
+			prefix = [span(strip.parent, "accent"), span(" add →", "dim")];
+		} else if (strip.kind === "removeChild") {
+			prefix = [span(strip.role, "error"), span(" remove?", "dim")];
 		} else {
 			const info = this.#settings.getRoleInfo(strip.role ?? "");
 			prefix = [
@@ -4677,6 +4879,10 @@ export class ModelHubComponent implements Component {
 					return [keys("save scope", "left", "right"), keys("choose", "enter"), cancel("cancel")];
 				case "thinking":
 					return [keys("thinking level", "left", "right"), keys("apply", "enter"), cancel("keep")];
+				case "childTemplate":
+					return [keys("choose", "left", "right"), keys("add", "enter"), cancel("cancel")];
+				case "removeChild":
+					return [keys("choose", "left", "right"), keys("remove", "enter"), cancel("keep")];
 			}
 		}
 		if (this.#assigning !== null) {
@@ -4720,6 +4926,18 @@ export class ModelHubComponent implements Component {
 			const compaction =
 				this.#callbacks.onCompactionPointChange && this.#roleRowModel() ? keys("compaction limit", "k") : undefined;
 			const compactor = this.#compactionSubject(row) ? keys("compactor", "m") : undefined;
+			if (row?.kind === "childRole") {
+				const pinned = this.#childRolePinned(row.role, row.parent);
+				const removable = this.#childRoleRemovable(row.parent);
+				return [
+					upDown("rows"),
+					keys("assign", "enter"),
+					(!removable || pinned) && this.#roles[row.parent]?.model ? keys(`use ${row.parent}`, "x") : undefined,
+					removable && !pinned ? keys("remove", "x") : undefined,
+					this.#childTemplates(row.parent).length > 0 ? keys("add", "a") : undefined,
+					keys("providers", "left"),
+				];
+			}
 			if (row?.kind === "compaction") {
 				return [
 					upDown("rows"),
@@ -4762,6 +4980,7 @@ export class ModelHubComponent implements Component {
 				keys("fallback", "f"),
 				keys("clear", "x"),
 				editable ? keys("thinking", "t") : undefined,
+				row?.kind === "role" && this.#childTemplates(row.role).length > 0 ? keys("add", "a") : undefined,
 				compaction,
 				compactor,
 				keys("cycle", "c"),

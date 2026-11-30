@@ -51,6 +51,27 @@ describe("getRoleInfo", () => {
 		expect(acceptedIds("judge", settings)).toEqual(["chat", "explicit-chat", "grounded-chat", "tiny", "judge"]);
 	});
 
+	test("nests mcp and advisor children while keeping only the advisor parent removable", () => {
+		const settings = Settings.isolated({});
+
+		expect(getRoleInfo("mcp", settings)).toMatchObject({ compactionRow: false });
+		expect(getRoleInfo("mcp", settings).removable).toBeUndefined();
+		expect(getRoleInfo("mcp-lifeos", settings)).toMatchObject({ parent: "mcp", compactionRow: false });
+		expect(getRoleInfo("mcp-lifeos", settings).removable).toBeUndefined();
+
+		expect(getRoleInfo("advisor", settings)).toMatchObject({ removable: true });
+		expect(getRoleInfo("advisor", settings).compactionRow).toBeUndefined();
+		expect(getRoleInfo("advisor-critic", settings)).toMatchObject({ parent: "advisor", compactionRow: false });
+		expect(getRoleInfo("advisor-critic", settings).removable).toBeUndefined();
+		// Configured metadata overrides presentation without dropping the tree fields.
+		const configured = Settings.isolated({ modelTags: { "advisor-critic": { name: "Critic", color: "error" } } });
+		expect(getRoleInfo("advisor-critic", configured)).toMatchObject({
+			parent: "advisor",
+			compactionRow: false,
+			name: "Critic",
+		});
+	});
+
 	test("custom metadata overrides presentation without widening model acceptance", () => {
 		const settings = Settings.isolated({
 			modelTags: {

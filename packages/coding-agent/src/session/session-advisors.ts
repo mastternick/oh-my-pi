@@ -613,6 +613,12 @@ export class SessionAdvisors {
 	#createTransformProviderContext: (() => (context: Context, model: Model) => Context | Promise<Context>) | undefined;
 	#advisors: ActiveAdvisor[] = [];
 	#advisorConfigs: AdvisorConfig[] | undefined;
+	/**
+	 * The current roster is an explicit empty selection (Phase C judge chose no
+	 * advisors), not "no WATCHDOG.yml". Keeps the legacy default advisor from
+	 * reviving a deliberate select-none.
+	 */
+	#advisorExplicitEmpty = false;
 	/** Advisor+tool keys already reported as unresolvable, so a notice fires once. */
 	#reportedUnresolvedGrants = new Set<string>();
 	#advisorConfigWarnings: string[];
@@ -689,11 +695,23 @@ export class SessionAdvisors {
 		if (this.#advisorEnabled) this.#buildAdvisorRuntime();
 	}
 
+	/**
+	 * True when this boundary belongs to a continuation an advisor itself
+	 * started. Phase C must not judge such a boundary: it is the advisor's own
+	 * follow-up, not a new task or phase, and re-judging it could schedule the
+	 * same retrospective in a loop.
+	 */
+	isAdvisorContinuationBoundary(messages: AgentMessage[]): boolean {
+		const continuation = this.#advisorContinuation;
+		return continuation !== undefined && lastPrimaryUserMessage(messages) === continuation.userMessage;
+	}
+
 	/** Queues eligible primary updates for each live advisor. */
 	async onPrimaryTurnEnd(
 		messages: AgentMessage[],
 		willContinue: boolean | undefined,
 		signal?: AbortSignal,
+		options?: { skipRuntimeTurnEnd?: boolean },
 	): Promise<void> {
 		const terminalBoundary = willContinue !== true;
 		if (terminalBoundary) this.#terminalUnwindActive = true;
@@ -712,6 +730,13 @@ export class SessionAdvisors {
 				// Delivery never pauses: advice already produced against work the
 				// reviewers saw still reaches the primary during an advisor continuation.
 				for (const advisor of this.#advisors) advisor.adviseTool.flushDeferredNotes();
+			}
+			// Phase C's final roster owns this boundary: its selected runtimes get
+			// the whole delta through dispatchFinalRetrospective, so the normal
+			// cadence must not consume the same delta a second time.
+			if (options?.skipRuntimeTurnEnd) {
+				this.#advisorContinuation = undefined;
+				return;
 			}
 			// A boundary of a continuation the advisor itself started is captured but
 			// never schedules a review: the next genuinely started boundary reviews it.
@@ -754,24 +779,7 @@ export class SessionAdvisors {
 				}
 			}
 			if (!scheduledAdvisors) return;
-			// Catch-up policy resolves per advisor at each boundary: a roster
-			// entry's `syncBacklog` override wins; omitted entries follow the
-			// global `advisor.syncBacklog` setting live (a settings change needs
-			// no rebuild). Only advisors whose review was scheduled this boundary
-			// are waited on, each under its own policy — a `strict` final reviewer
-			// blocks the boundary (no wall-clock cap; abort, failure, quota,
-			// transition, and disposal still release it) while an asynchronous
-			// turn reviewer never parks the primary.
-			const globalSyncBacklog = cfgAdvisorSyncBacklog.get(this.#host.settings);
-			const waits: Promise<boolean>[] = [];
-			for (const scheduled of scheduledAdvisors) {
-				const syncBacklog = scheduled.syncBacklog ?? globalSyncBacklog;
-				if (syncBacklog === "off") continue;
-				const strict = syncBacklog === "strict";
-				const threshold = strict ? 1 : Number.parseInt(syncBacklog, 10);
-				waits.push(scheduled.runtime.waitForCatchup(strict ? undefined : 30_000, threshold, signal));
-			}
-			await Promise.all(waits);
+			await Promise.all(this.#advisorCatchupWaits(scheduledAdvisors, signal));
 		} finally {
 			this.#advisorTerminalBoundaryOpen = false;
 			// Window closed: deliver everything buffered during flush + catch-up
@@ -785,6 +793,75 @@ export class SessionAdvisors {
 			// `advisor.continueSeverity` may still request a continuation.
 			if (!terminalBoundary) this.#terminalUnwindActive = false;
 		}
+	}
+
+	/**
+	 * Catch-up policy resolves per advisor at each boundary: a roster entry's
+	 * `syncBacklog` override wins; omitted entries follow the global
+	 * `advisor.syncBacklog` setting live (a settings change needs no rebuild).
+	 * Only advisors whose review was scheduled this boundary are waited on,
+	 * each under its own policy — a `strict` final reviewer blocks the boundary
+	 * (no wall-clock cap; abort, failure, quota, transition, and disposal still
+	 * release it) while an asynchronous turn reviewer never parks the primary.
+	 */
+	#advisorCatchupWaits(scheduled: readonly ActiveAdvisor[], signal?: AbortSignal): Promise<boolean>[] {
+		const globalSyncBacklog = cfgAdvisorSyncBacklog.get(this.#host.settings);
+		const waits: Promise<boolean>[] = [];
+		for (const advisor of scheduled) {
+			const syncBacklog = advisor.syncBacklog ?? globalSyncBacklog;
+			if (syncBacklog === "off") continue;
+			const strict = syncBacklog === "strict";
+			const threshold = strict ? 1 : Number.parseInt(syncBacklog, 10);
+			waits.push(advisor.runtime.waitForCatchup(strict ? undefined : 30_000, threshold, signal));
+		}
+		return waits;
+	}
+
+	/**
+	 * Explicitly dispatch one final retrospective to every live `agent-end`
+	 * advisor, for the Phase C terminal boundary. The normal {@link onPrimaryTurnEnd}
+	 * cadence has already been evaluated for this boundary and is skipped in
+	 * favour of this call, so a selected coach receives exactly one review of
+	 * the task. Waits for each review to finish (no wall-clock cap): the caller
+	 * restores the manual roster immediately afterwards and disposal would abort
+	 * an in-flight retrospective.
+	 *
+	 * @returns the number of advisors dispatched.
+	 */
+	async dispatchFinalRetrospective(messages: AgentMessage[], signal?: AbortSignal): Promise<number> {
+		const defaultReviewMode = cfgAdvisorReviewMode.get(this.#host.settings);
+		const dispatched: ActiveAdvisor[] = [];
+		for (const advisor of this.#advisors) {
+			if (advisor.runtime.disposed) continue;
+			if ((advisor.reviewMode ?? defaultReviewMode) !== "agent-end") continue;
+			advisor.pendingCoveredTurn = Math.max(1, this.#advisorPrimaryTurnsCompleted);
+			try {
+				// A rebuilt runtime seeds its cursor to the current transcript, so
+				// the explicit retrospective must rewind to review the task window
+				// the caller passes here instead of rendering an empty delta.
+				advisor.runtime.seedTo(0);
+				const before = advisor.runtime.backlog;
+				advisor.runtime.onTurnEnd(messages, { willContinue: false, dispatch: true });
+				if (advisor.runtime.backlog > before) dispatched.push(advisor);
+			} catch (error) {
+				logger.warn("advisor final retrospective threw; delta dropped", {
+					advisor: advisor.name,
+					err: String(error),
+				});
+			}
+		}
+		if (dispatched.length === 0) return 0;
+		// Open the same terminal merge window onPrimaryTurnEnd uses: every note
+		// these reviews produce collects here and delivers as ONE merged message
+		// through the boundary guidance, not one card per advisor.
+		this.#advisorTerminalBoundaryOpen = true;
+		try {
+			await Promise.all(dispatched.map(advisor => advisor.runtime.waitForCatchup(undefined, 1, signal)));
+		} finally {
+			this.#advisorTerminalBoundaryOpen = false;
+			this.#flushAdvisorBoundaryNotes();
+		}
+		return dispatched.length;
 	}
 
 	/** Rebuilds live advisors when role assignments alter their resolved runtime inputs. */
@@ -1153,7 +1230,7 @@ export class SessionAdvisors {
 	}
 
 	#resolveAdvisorRuntimeDescriptors(emitWarnings: boolean): AdvisorRuntimeDescriptor[] {
-		const legacy = !this.#advisorConfigs?.length;
+		const legacy = !this.#advisorExplicitEmpty && !this.#advisorConfigs?.length;
 		const roster: AdvisorConfig[] = legacy ? [{ name: "default" }] : this.#advisorConfigs!;
 		const descriptors: AdvisorRuntimeDescriptor[] = [];
 		const usedSlugs = new Set<string>();
@@ -2916,12 +2993,41 @@ export class SessionAdvisors {
 		advisors: AdvisorConfig[],
 		sharedInstructions: string | undefined,
 		sharedMaxNotesPerUpdate?: number,
+		options?: { explicitEmpty?: boolean; seedTo?: number },
 	): number {
+		this.#advisorExplicitEmpty = options?.explicitEmpty === true;
 		this.#advisorConfigs = advisors;
 		this.#advisorSharedInstructions = sharedInstructions;
 		this.#advisorSharedMaxNotesPerUpdate = sharedMaxNotesPerUpdate;
 		this.#rebuildAdvisorRuntime();
+		// A rebuild normally seeds each runtime at the current transcript end so
+		// history is not replayed. Restoring the manual roster at a terminal
+		// boundary instead rewinds to the task start, so its agent-end advisors
+		// still review the task the judge failed to judge.
+		if (options?.seedTo !== undefined) {
+			for (const advisor of this.#advisors) advisor.runtime.seedTo(options.seedTo);
+		}
 		return this.#advisors.length;
+	}
+
+	/** The current live roster configuration; the Phase C coordinator captures it as the manual fallback. */
+	getAdvisorConfigs(): AdvisorConfig[] {
+		return [...(this.#advisorConfigs ?? [])];
+	}
+
+	/** Shared instructions discovered with the manual roster, restored with it. */
+	getAdvisorSharedInstructions(): string | undefined {
+		return this.#advisorSharedInstructions;
+	}
+
+	/** Shared notes-per-update budget discovered with the manual roster, restored with it. */
+	getAdvisorSharedMaxNotesPerUpdate(): number | undefined {
+		return this.#advisorSharedMaxNotesPerUpdate;
+	}
+
+	/** Primary boundaries observed so far; the final judge sees it as turn count. */
+	getAdvisorPrimaryTurnCount(): number {
+		return this.#advisorPrimaryTurnsCompleted;
 	}
 
 	/**

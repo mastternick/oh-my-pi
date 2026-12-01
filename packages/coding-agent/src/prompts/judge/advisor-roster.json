@@ -1,0 +1,34 @@
+{
+	"cadence": {
+		"instructions": "Advisor \"{{label}}\" (slug \"{{slug}}\"): {{description}} Decide whether this advisor should review the current work, and how often. Manual advisor entries are a default hint, not an obligation: choose `none` when the advisor's perspective does not help this task or phase, even if it is manually configured. `turn-N` reviews every N primary turns; `agent-end` reviews once, at the end of the task.",
+		"criteria": {
+			"none": "This advisor would add nothing to the current task or phase.",
+			"turn-1": "Review after every primary turn; the task is high-stakes or fast-moving.",
+			"turn-2": "Review every second primary turn; steady progress with moderate risk.",
+			"turn-3": "Review every third primary turn; a long task where a light cadence suffices.",
+			"agent-end": "Review once at the end of the task as a retrospective."
+		}
+	},
+	"model": {
+		"instructions": "Advisor \"{{label}}\" (slug \"{{slug}}\"): choose a model for this task only, from the session models listed below, or `inherit` to keep the advisor's configured model. The choice is temporary and never persisted.",
+		"criteria": {}
+	},
+	"effort": {
+		"instructions": "Advisor \"{{label}}\" (slug \"{{slug}}\"): choose a reasoning effort for this task only, or `inherit` to keep its configured effort. The effort is appended to the chosen model selector as a thinking suffix.",
+		"criteria": {
+			"inherit": "Keep the advisor's configured thinking level.",
+			"low": "Minimal reasoning; quick, mechanical review.",
+			"medium": "Everyday reasoning.",
+			"high": "Deeper reasoning for a risky change.",
+			"xhigh": "Very deep reasoning for a subtle or high-blast-radius change.",
+			"max": "Maximum reasoning; reserve for the hardest, highest-risk work."
+		}
+	},
+	"expiry": {
+		"instructions": "When should this temporary roster expire? `task-end` lasts until the current task finishes; `phase-end` lasts until the current todo phase changes. The manual roster is restored in either case.",
+		"criteria": {
+			"task-end": "Keep this roster for the whole task.",
+			"phase-end": "Replace this roster when the current todo phase changes."
+		}
+	}
+}

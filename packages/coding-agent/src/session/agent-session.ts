@@ -559,6 +559,7 @@ const TITLE_DRIFT_JUDGE_TIMEOUT_MS = 15_000;
 
 import { StallGuard, stalledWaiters } from "./stalled-waiters";
 import { LoopGuards, type StreamGuardsHost, StreamingEditGuard } from "./stream-guards";
+import { AdvisorRosterCoordinator, deliverAdvisorBoundary } from "./advisor-roster";
 import { AutoParallelCoordinator } from "./auto-parallel";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE, TodoTracker, type TodoTrackerHost } from "./todo-tracker";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "./ttsr-coordinator";
@@ -1211,6 +1212,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#goalModeState: GoalModeState | undefined;
 	#goalRuntime: GoalRuntime;
 	readonly #advisors: SessionAdvisors;
+	/** Phase C: judge-selected, task-scoped advisor rosters (never persisted). */
+	readonly #advisorRoster: AdvisorRosterCoordinator;
 	/** Resolves once the resume-time advisor spend backfill settles. */
 	#advisorCostRestore: Promise<void> = Promise.resolve();
 	#goalTurnCounter = 0;
@@ -2624,7 +2627,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#loopGuards.recordTurn(messages, context);
 			await this.#prewalk.advanceAtTurnEnd(messages, context);
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
-			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
+			await deliverAdvisorBoundary(this.#advisorRoster, this.#advisors, messages, context?.willContinue, signal);
 			await this.#maintenance.maintainContextMidRun(messages, signal, context);
 		});
 		this.yieldQueue = new YieldQueue({
@@ -3064,6 +3067,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				config.createAdvisorTransformProviderContext ??
 				(sharedTransformProviderContext ? () => sharedTransformProviderContext : undefined),
 		});
+		this.#advisorRoster = new AdvisorRosterCoordinator({
+			settings: this.settings,
+			registry: this.#modelRegistry,
+			sessionId: () => this.sessionId,
+			telemetry: this.agent.telemetry,
+			onUsage: journalJudgmentUsage(this.sessionManager),
+			sessionModel: () => this.model,
+			availableModels: () => this.#modelRegistry.getAvailable(),
+			isEnabled: () => this.#advisors.isAdvisorEnabled(),
+			agentDir: () => this.settings.getAgentDir(),
+			getMessages: () => this.agent.state.messages,
+			getPhases: () => this.getTodoPhases(),
+			getPrimaryTurnCount: () => this.#advisors.getAdvisorPrimaryTurnCount(),
+			getManualConfigs: () => this.#advisors.getAdvisorConfigs(),
+			getSharedInstructions: () => this.#advisors.getAdvisorSharedInstructions(),
+			getSharedMaxNotesPerUpdate: () => this.#advisors.getAdvisorSharedMaxNotesPerUpdate(),
+			applyConfigs: (advisors, sharedInstructions, sharedMaxNotesPerUpdate, options) =>
+				this.#advisors.applyAdvisorConfigs(advisors, sharedInstructions, sharedMaxNotesPerUpdate, options),
+		});
 
 		const maintenanceHost: SessionMaintenanceHost = {
 			agent: this.agent,
@@ -3171,7 +3193,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#todo.syncFromBranch();
 				this.#modelMentions.syncFromBranch();
 			},
-			resetAdvisorRuntimes: (reason, options) => this.#advisors.resetAllRuntimes(reason, options),
+			resetAdvisorRuntimes: (reason, options) => {
+				// Only a message-dropping compaction changes the primary task
+				// window. Shake and image-drop rewrite messages in place.
+				if (options?.compacted) this.#advisorRoster.noteHistoryRewrite(options.previousMessages);
+				this.#advisors.resetAllRuntimes(reason, options);
+			},
 			rebaseAdvisorPrefix: reason => this.#advisors.rebaseDeliveredPrefixes(reason),
 			rebaseAfterCompaction: () => this.#stats.rebaseAfterCompaction(),
 			recordAnchoredHistoryRewrite: tokensRemoved => this.#stats.recordAnchoredHistoryRewrite(tokensRemoved),
@@ -9751,6 +9778,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (additional !== undefined) this.#models.applyChillax(promptText);
 				return additional;
 			},
+			discard: preparation.discard,
 		};
 	}
 
@@ -9765,23 +9793,68 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		images: ImageContent[] | undefined,
 		signal: AbortSignal,
 	): Promise<QueuedMessagePreparation> {
+		if (signal.aborted) return { commit: () => undefined };
 		const generation = this.#promptGeneration;
-		await this.#prewalk.beginAutoTask();
-		const autoPrewalk = this.#prewalk.classifyAuto(prompt, signal);
-		const autoParallel = message.role === "user" ? this.#autoParallel.start(prompt, signal) : undefined;
-		const preparation = await this.#prepareAgentStart(message, prompt, images, generation, signal, "queued");
-		const decision = await autoPrewalk;
-		const plan = await autoParallel;
-		return {
-			commit: () => {
-				const additional = preparation.commit();
-				if (additional === undefined) return undefined;
-				const nudges = [this.#autoParallel.apply(plan), this.#prewalk.applyAuto(decision)].filter(
-					nudge => nudge !== undefined,
-				);
-				return nudges.length > 0 ? [...additional, ...nudges] : additional;
-			},
+		// The agent may cancel the claim (replaceQueue/moveFollowUps) before commit,
+		// or discard a committed delivery before it is consumed: either way restore
+		// any temporary roster this preparation applied.
+		let rosterEnded = false;
+		let rosterTaskStarted = false;
+		const dropRoster = (): void => {
+			if (rosterTaskStarted && !rosterEnded) {
+				rosterEnded = true;
+				this.#advisorRoster.endTask();
+			}
 		};
+		signal.addEventListener("abort", dropRoster, { once: true });
+		try {
+			await this.#prewalk.beginAutoTask();
+			const autoPrewalk = this.#prewalk.classifyAuto(prompt, signal);
+			const autoParallel = message.role === "user" ? this.#autoParallel.start(prompt, signal) : undefined;
+			// A queued follow-up starts a new task in the same run: judge its roster
+			// here, exactly like the direct prompt path, never per model call.
+			const rosterTask = this.#advisorRoster.beginTask(prompt, signal);
+			rosterTaskStarted = true;
+			await rosterTask.catch(error => {
+				logger.warn("advisor roster judgment failed for a queued task; keeping the manual roster", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+				this.#advisorRoster.restore();
+			});
+			const preparation = await this.#prepareAgentStart(message, prompt, images, generation, signal, "queued");
+			const decision = await autoPrewalk;
+			const plan = await autoParallel;
+			return {
+				commit: () => {
+					try {
+						const additional = preparation.commit();
+						if (additional === undefined || signal.aborted) {
+							// The queued message was withdrawn or cancelled before dispatch.
+							dropRoster();
+							return undefined;
+						}
+						const nudges = [this.#autoParallel.apply(plan), this.#prewalk.applyAuto(decision)].filter(
+							nudge => nudge !== undefined,
+						);
+						if (signal.aborted) {
+							dropRoster();
+							return undefined;
+						}
+						// The signal no longer owns cleanup once every synchronous commit step
+						// succeeded; a later drop of the committed delivery arrives via discard.
+						signal.removeEventListener("abort", dropRoster);
+						return nudges.length > 0 ? [...additional, ...nudges] : additional;
+					} catch (error) {
+						dropRoster();
+						throw error;
+					}
+				},
+				discard: dropRoster,
+			};
+		} catch (error) {
+			dropRoster();
+			throw error;
+		}
 	}
 
 	/** A new top-level task the user authored: a typed prompt or a user-invoked skill, never injected or delegated. */
@@ -9935,6 +10008,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSequence++;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
+		// A task-start judgment owns a temporary roster until the terminal
+		// boundary. If setup refuses or throws before a run goes live, this
+		// finally must restore the manual roster instead of leaving it applied.
+		let advisorRosterArmed = false;
 		try {
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary();
@@ -9946,6 +10023,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Auto-parallel splits typed prompts only; a skill prompt's body is instructions, not a list of tasks.
 			const autoParallel =
 				userTask && message.role === "user" ? this.#autoParallel.start(expandedText, setupAbort.signal) : undefined;
+			// Phase C: judge the task's opening roster once, here at task start —
+			// never per model call. A failure keeps the complete manual roster.
+			if (userTask) {
+				advisorRosterArmed = true;
+				await this.#advisorRoster.beginTask(expandedText, setupAbort.signal).catch(error => {
+					logger.warn("advisor roster judgment failed; keeping the manual roster", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+					this.#advisorRoster.restore();
+				});
+			}
 			if (!(await logger.time("prompt:usagePreflight", () => this.#runUsageAwarePreflightForNextModelCall())))
 				return false;
 			// A capped session hands the prompt back rather than start a run whose first request it refuses.
@@ -10209,6 +10297,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return true;
 		} finally {
+			// Preflight refusal, cost cap, compaction, or any setup throw before
+			// the run went live leaves no terminal boundary to end the task scope.
+			// endTask is idempotent after a normal terminal boundary.
+			if (advisorRosterArmed) this.#advisorRoster.endTask();
 			// The per-turn before_agent_start override lives only for this turn.
 			this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
@@ -12025,11 +12117,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	setTodoPhases(phases: TodoPhase[]): void {
 		this.#todo.setPhases(phases);
+		// Phase C judges a changed active phase at the next turn boundary, never
+		// from inside a tool call or model request.
+		this.#advisorRoster.noteTodoPhases(phases);
 	}
 
 	/** Replace the list from outside the `todo` tool: update the cache and record a `user_todo_edit` entry so reloads keep it. */
 	commitTodoPhases(phases: TodoPhase[]): void {
 		this.#todo.setPhases(phases);
+		this.#advisorRoster.noteTodoPhases(phases);
 		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
 	}
 
@@ -16828,8 +16924,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		advisors: AdvisorConfig[],
 		sharedInstructions: string | undefined,
 		sharedMaxNotesPerUpdate?: number,
+		options?: { explicitEmpty?: boolean; seedTo?: number },
 	): number {
-		return this.#advisors.applyAdvisorConfigs(advisors, sharedInstructions, sharedMaxNotesPerUpdate);
+		const count = this.#advisors.applyAdvisorConfigs(advisors, sharedInstructions, sharedMaxNotesPerUpdate, options);
+		// This is the manual `/advisor configure` path, never the Phase C
+		// coordinator's temporary apply: the saved roster is the new fallback.
+		this.#advisorRoster.noteManualRoster(advisors, sharedInstructions, sharedMaxNotesPerUpdate);
+		return count;
+	}
+
+	/**
+	 * Phase C terminal boundary: explicitly dispatch one retrospective to every
+	 * live `agent-end` advisor. {@link SessionAdvisors.onPrimaryTurnEnd} has already
+	 * evaluated this boundary's normal cadence, so this call is the single review
+	 * the judge-selected final roster receives.
+	 *
+	 * @returns the number of advisors dispatched.
+	 */
+	async dispatchAdvisorFinalRetrospective(messages: AgentMessage[], signal?: AbortSignal): Promise<number> {
+		return this.#advisors.dispatchFinalRetrospective(messages, signal);
 	}
 
 	/**

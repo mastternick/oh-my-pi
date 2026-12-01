@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `QueuedMessagePreparation` accepts an optional `discard()` that runs when a committed queued batch is withdrawn or requeued before delivery (or its claim is replaced during commit), so a preparation can release state it applied; a batch that is still sent, or fully delivered, is never discarded.
+
 ## [19.0.0] - 2026-11-18
 
 ### Added

@@ -451,6 +451,7 @@ export class Agent {
 		messages: AgentMessage[];
 		next: number;
 		additional: readonly AgentMessage[];
+		discard?: () => void;
 	}>();
 	/** Messages {@link withdrawUndeliveredQueuedMessages} took back, keyed to the run that must not record them. */
 	#withdrawnMessages = new WeakMap<AgentMessage, AbortController>();
@@ -1080,9 +1081,15 @@ export class Agent {
 		try {
 			const preparation = await prepare(messages, preparationSignal, queue);
 			signal.throwIfAborted();
-			if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) return [];
+			if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) {
+				preparation?.discard?.();
+				return [];
+			}
 			const additional = preparation?.commit();
-			if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) return [];
+			if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) {
+				preparation?.discard?.();
+				return [];
+			}
 			if (preparation && additional === undefined) {
 				// Stop this attempt before the loop can immediately reclaim the restored batch.
 				runController?.abort();
@@ -1095,6 +1102,7 @@ export class Agent {
 				messages,
 				next: 0,
 				additional: additional ?? [],
+				discard: preparation?.discard,
 			});
 			this.#emitQueueChanged();
 			return additional?.length ? [...messages, ...additional] : messages;
@@ -1109,6 +1117,8 @@ export class Agent {
 
 	#cancelQueuedMessagePreparation(queue: QueuedMessageQueue, restore = false): void {
 		if (!restore) {
+			// A committed delivery is already in the run's context and will still be
+			// sent: forget its bookkeeping, but do not discard its preparation.
 			for (const delivery of this.#queuedMessageDeliveries) {
 				if (delivery.queue === queue) this.#queuedMessageDeliveries.delete(delivery);
 			}
@@ -1142,6 +1152,7 @@ export class Agent {
 		for (const delivery of this.#queuedMessageDeliveries) {
 			if (delivery.controller !== controller) continue;
 			this.#queuedMessageDeliveries.delete(delivery);
+			delivery.discard?.();
 			for (let i = delivery.next; i < delivery.messages.length; i++) {
 				restored[delivery.queue].push(delivery.messages[i]);
 			}
@@ -1209,6 +1220,7 @@ export class Agent {
 			const pending = delivery.messages.slice(delivery.next);
 			withdrawn[delivery.queue].push(...pending);
 			for (const message of [...pending, ...delivery.additional]) suppress(message, delivery.controller);
+			delivery.discard?.();
 		}
 		this.#queuedMessageDeliveries.clear();
 		if (withdrawn.steering.length > 0 || withdrawn.followUp.length > 0) {

@@ -36,6 +36,8 @@ export type StreamFn = (
 export interface QueuedMessagePreparation {
 	/** Append context after the originals; undefined stops this attempt, retaining originals unless explicitly removed. */
 	commit(): readonly AgentMessage[] | undefined;
+	/** Discard a committed preparation whose queued messages were removed before delivery. */
+	discard?(): void;
 }
 
 /** Which agent queue a batch came from: steering amends the running task, follow-ups start the next one. */

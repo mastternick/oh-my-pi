@@ -515,6 +515,89 @@ describe("queued message preparation", () => {
 		expect(mock.calls.flatMap(call => userTexts(call.context.messages))).not.toContain("removed while claimed");
 	});
 
+	it("discards a committed preparation exactly once when its claim is replaced during commit", async () => {
+		const mock = createMockModel({ handler: { content: ["done"] } });
+		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+		let discards = 0;
+		agent.prepareQueuedMessages = () => ({
+			commit: () => {
+				agent.replaceQueue("followUp", []);
+				return [];
+			},
+			discard: () => {
+				discards++;
+			},
+		});
+		agent.followUp(createUserMessage("dropped after commit"));
+
+		await agent.continue().catch(error => error);
+
+		expect(discards).toBe(1);
+		expect(mock.calls.flatMap(call => userTexts(call.context.messages))).not.toContain("dropped after commit");
+	});
+
+	it("never discards a fully delivered preparation", async () => {
+		const mock = createMockModel({ handler: { content: ["done"] } });
+		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+		let discards = 0;
+		agent.prepareQueuedMessages = () => ({
+			commit: () => [],
+			discard: () => {
+				discards++;
+			},
+		});
+		agent.followUp(createUserMessage("delivered"));
+
+		await agent.continue();
+		agent.replaceQueue("followUp", []);
+
+		expect(discards).toBe(0);
+		expect(mock.calls.flatMap(call => userTexts(call.context.messages))).toContain("delivered");
+	});
+
+	it("keeps a committed follow-up's preparation when the queue is replaced before the model call", async () => {
+		const mock = createMockModel({ handler: { content: ["done"] } });
+		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+		let discards = 0;
+		agent.prepareQueuedMessages = () => ({
+			commit: () => [],
+			discard: () => {
+				discards++;
+			},
+		});
+		agent.addBeforeModelCallHook(() => agent.replaceQueue("followUp", []));
+		agent.followUp(createUserMessage("committed then replaced"));
+
+		await agent.continue();
+
+		expect(discards).toBe(0);
+		expect(mock.calls.flatMap(call => userTexts(call.context.messages))).toContain("committed then replaced");
+	});
+
+	it("discards a committed preparation once when its undelivered messages are withdrawn", async () => {
+		const mock = createMockModel({ handler: { content: ["done"] } });
+		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+		let discards = 0;
+		agent.prepareQueuedMessages = () => ({
+			commit: () => [],
+			discard: () => {
+				discards++;
+			},
+		});
+		agent.addBeforeModelCallHook(() => {
+			agent.withdrawUndeliveredQueuedMessages();
+		});
+		agent.followUp(createUserMessage("withdrawn"));
+
+		await agent.continue().catch(error => error);
+
+		expect(discards).toBe(1);
+	});
+
 	it("LIFO editor restoration removes claimed originals and preserves the rest of the batch", async () => {
 		const mock = createMockModel({ handler: { content: ["done"] } });
 		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model }, followUpMode: "all" });

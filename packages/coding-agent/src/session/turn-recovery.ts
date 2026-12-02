@@ -49,6 +49,7 @@ import {
 	resolveThinkingLevelForModel,
 } from "@oh-my-pi/pi-tui/thinking";
 import type { EditModeSetting } from "../edit/settings";
+import { ADVISOR_ROSTER_UNAVAILABLE_PREFIX } from "./advisor-roster";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
 import type {
@@ -868,6 +869,7 @@ export class TurnRecovery {
 	 */
 	async recordUsageLimitOutcome(message: AssistantMessage): Promise<boolean> {
 		if (message.stopReason !== "error") return false;
+		if (this.isAdvisorRosterStop(message)) return false;
 		const id = this.#classifyRetryMessage(message);
 		const activeModel = this.#host.model();
 		if (!activeModel || !AIError.is(id, AIError.Flag.UsageLimit)) return false;
@@ -1139,7 +1141,7 @@ export class TurnRecovery {
 	}
 
 	#isRecoverableProviderEmptyOutput(message: AssistantMessage): boolean {
-		if (message.stopReason !== "error") return false;
+		if (message.stopReason !== "error" || this.#isNonRetryableStop(message)) return false;
 		const id = this.#classifyRetryMessage(message);
 		if (!AIError.is(id, AIError.Flag.EmptyResponse)) return false;
 		return message.content.every(
@@ -1561,8 +1563,15 @@ export class TurnRecovery {
 		return id;
 	}
 
-	#isUsagePreflightBlocked(message: AssistantMessage): boolean {
-		return message.errorMessage?.startsWith(USAGE_PREFLIGHT_BLOCKED_PREFIX) === true;
+	/** An exhausted judge chain or a usage-preflight block is a deliberate stop: retrying re-judges the same outage. */
+	#isNonRetryableStop(message: AssistantMessage): boolean {
+		return (
+			this.isAdvisorRosterStop(message) || message.errorMessage?.startsWith(USAGE_PREFLIGHT_BLOCKED_PREFIX) === true
+		);
+	}
+	/** An exhausted advisor judge chain: never retried, never a credential or model-fallback signal. */
+	isAdvisorRosterStop(message: AssistantMessage): boolean {
+		return message.errorMessage?.startsWith(ADVISOR_ROSTER_UNAVAILABLE_PREFIX) === true;
 	}
 	/**
 	 * Retry an empty, reason-less provider abort: a turn with no content that
@@ -1652,7 +1661,7 @@ export class TurnRecovery {
 	 */
 	isRetryableError(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
-		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (this.#isNonRetryableStop(message)) return false;
 		if (AIError.isResponsesRequestBodyReadTimeout(message)) return false;
 		const model = this.#host.model();
 		const immutableAnthropicThinkingError =
@@ -2583,7 +2592,7 @@ export class TurnRecovery {
 		const model = this.#activeFireworksFastModel();
 		if (!model) return false;
 		if (message.stopReason !== "error") return false;
-		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (this.#isNonRetryableStop(message)) return false;
 		if (this.#hasReplayUnsafeOutput(message)) return false;
 		// A content refusal/sensitivity stop is the model's decision, not a route
 		// failure — switching to the base model would just re-trigger it.
@@ -2613,7 +2622,7 @@ export class TurnRecovery {
 	 */
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
-		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (this.#isNonRetryableStop(message)) return false;
 		const model = this.#host.model();
 		if (!model) return false;
 		const immutableAnthropicThinkingError =

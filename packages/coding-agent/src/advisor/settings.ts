@@ -161,3 +161,34 @@ export const cfgAdvisorEvictStaleResults = register({
 		condition: "advisorEnabled",
 	},
 });
+
+/**
+ * Argv of an external command run when the advisor roster judge is unavailable (every candidate failed).
+ * Empty means no external notification. Provider- and channel-neutral: the command decides where it goes.
+ */
+export const cfgAdvisorRosterFailureNotifyCommand = register({
+	id: "advisor.rosterFailureNotifyCommand",
+	protocolDefault: ["rpc", "acp"],
+	type: "array",
+	default: [] as readonly string[],
+	ui: {
+		tab: "model",
+		group: "Advisor",
+		label: "Advisor Roster Failure Notify Command",
+		description: "Command argv run when the advisor roster judge is unavailable. Empty disables it.",
+		condition: "advisorEnabled",
+	},
+});
+
+/** Per-candidate ceiling for the roster judge: a candidate past it falls through to the next one. */
+export const cfgAdvisorRosterCandidateTimeoutMs = register({
+	id: "advisor.rosterCandidateTimeoutMs",
+	type: "number",
+	default: 120_000,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw <= 0) {
+			throw new Error("advisor.rosterCandidateTimeoutMs must be a positive safe integer");
+		}
+	},
+});

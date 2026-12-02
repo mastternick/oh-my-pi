@@ -191,6 +191,7 @@ function nativeLoopback({
 	return {
 		deps: { settings, registry, purpose: "test", sessionId: "loopback-session" },
 		attempted,
+		backup: models[1],
 		started: started.promise,
 		recover: () => {
 			healthy = true;
@@ -1272,6 +1273,33 @@ describe("ChainJudge", () => {
 		expect(fixture.attempted).toEqual(["loopback-primary"]);
 	});
 
+	it("applies a configured-fallback candidate that answers under a caller ceiling", async () => {
+		using fixture = nativeLoopback({ delayPrimaryMs: 1_000 });
+		fixture.recover();
+		const result = await new ChainJudge({ ...fixture.deps, attemptTimeoutMs: 10_000 }).judge({
+			state: "locate the scheduler",
+			questions: { level: TIER_QUESTION },
+		});
+		expect(result.model).toBe("loopback-primary");
+		expect(fixture.attempted).toEqual(["loopback-primary"]);
+	}, 15_000);
+
+	it("falls through a candidate that passes a caller ceiling to the session model", async () => {
+		using fixture = nativeLoopback({ configuredFallback: false, delayPrimaryMs: 3_000 });
+		fixture.recover();
+		const result = await new ChainJudge({
+			...fixture.deps,
+			sessionModel: fixture.backup,
+			sessionFallback: "always",
+			attemptTimeoutMs: 500,
+		}).judge({
+			state: "locate the scheduler",
+			questions: { level: TIER_QUESTION },
+		});
+		expect(result.model).toBe("loopback-backup");
+		expect(fixture.attempted).toEqual(["loopback-primary", "loopback-backup"]);
+	}, 15_000);
+
 	it("bounds native response bodies that stop arriving after the headers", async () => {
 		using fixture = nativeLoopback({ hangBody: true });
 		const result = await new ChainJudge(fixture.deps).judge(
@@ -1409,6 +1437,53 @@ describe("ChainJudge", () => {
 		// The primary's three entries are its initial completion plus two format
 		// corrections. A duplicated session fallback would add another three.
 		expect(attempted).toEqual([ONLINE.id, ONLINE.id, ONLINE.id, ONLINE_BACKUP.id]);
+	});
+
+	it("appends the session model after a failed native judge when sessionFallback is always", async () => {
+		const settings = Settings.isolated({ modelRoles: { judge: "typesafe/jev-preview" } });
+		const registry = makeRegistry([JEV_PREVIEW, ONLINE_BACKUP], {
+			typesafe: "ts-key",
+			[ONLINE_BACKUP.provider]: "online-key",
+		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async () => new Response("rejected", { status: 400 })),
+		);
+		const attempted: string[] = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+			attempted.push(model.id);
+			return reply(model, "level: low");
+		});
+
+		const result = await new ChainJudge({
+			settings,
+			registry,
+			purpose: "advisor-roster",
+			sessionModel: ONLINE_BACKUP,
+			sessionFallback: "always",
+		}).judge({ state: "rename a local", questions: { level: TIER_QUESTION } });
+
+		expect(result.answers.level.choice).toBe("low");
+		expect(attempted).toEqual([ONLINE_BACKUP.id]);
+	});
+
+	it("does not append the session model after a failed native judge without sessionFallback", async () => {
+		const settings = Settings.isolated({ modelRoles: { judge: "typesafe/jev-preview" } });
+		const registry = makeRegistry([JEV_PREVIEW, ONLINE_BACKUP], {
+			typesafe: "ts-key",
+			[ONLINE_BACKUP.provider]: "online-key",
+		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async () => new Response("rejected", { status: 400 })),
+		);
+		const online = vi.spyOn(ai, "completeSimple");
+
+		await expect(
+			new ChainJudge({ settings, registry, purpose: "test", sessionModel: ONLINE_BACKUP }).judge({
+				state: "rename a local",
+				questions: { level: TIER_QUESTION },
+			}),
+		).rejects.toThrow();
+		expect(online).not.toHaveBeenCalled();
 	});
 
 	it("follows a judge role change inside the chain reuse window, agreeing with the native gate", () => {

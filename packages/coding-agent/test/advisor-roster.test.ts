@@ -11,8 +11,12 @@ import {
 	type JudgmentResult,
 	type Questions,
 	tokenUsage,
+	type Api,
+	type Model,
 } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
 import { discoverAdvisorConfigs } from "@oh-my-pi/pi-coding-agent/advisor/config";
 import type { PersonaCatalogEntry } from "@oh-my-pi/pi-coding-agent/advisor/personas";
@@ -25,6 +29,9 @@ import {
 	type AdvisorBoundaryDelivery,
 	AdvisorRosterCoordinator,
 	AdvisorRosterError,
+	AdvisorRosterUnavailableError,
+	formatAdvisorRosterFailure,
+	notifyAdvisorRosterUnavailable,
 	type AdvisorRosterHost,
 	buildAdvisorRosterRequest,
 	collectAdvisorRosterSignals,
@@ -34,7 +41,13 @@ import {
 	selectionsToAdvisorConfigs,
 	validateAdvisorRosterSelections,
 } from "@oh-my-pi/pi-coding-agent/session/advisor-roster";
-import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
+import {
+	ChainJudge,
+	JUDGMENT_DECISION_ENTRY,
+	JudgmentUnavailableError,
+	type JudgmentDecision,
+} from "@oh-my-pi/pi-coding-agent/judgment";
+import { cfgAdvisorRosterCandidateTimeoutMs } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import type { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -326,6 +339,31 @@ describe("advisor roster coordinator", () => {
 		expect(applied[1]?.explicitEmpty).toBe(false);
 	});
 
+	it("applies a judgment that answers after 4.5 s, since the coordinator adds no 4 s deadline of its own", async () => {
+		// Real timers: the regressed deadline is a hardcoded production constant with no injection seam.
+		const { host, applied } = createHost(CATALOG, MANUAL, () => ({}));
+		const judge = makeJudge(request => rosterAnswers(request, { coach: "agent-end" }));
+		host.createJudge = () => ({
+			label: "slow judge",
+			async judge<Q extends Questions>(
+				request: JudgmentRequest<Q>,
+				options: { signal?: AbortSignal } = {},
+			): Promise<JudgmentResult<Q>> {
+				const { promise, resolve, reject } = Promise.withResolvers<void>();
+				const timer = setTimeout(resolve, 4_500);
+				options.signal?.addEventListener("abort", () => {
+					clearTimeout(timer);
+					reject(options.signal?.reason);
+				});
+				await promise;
+				return judge.judge(request);
+			},
+		});
+		await new AdvisorRosterCoordinator(host).beginTask("task");
+		expect(applied).toHaveLength(1);
+		expect(applied[0]?.configs.map(config => config.name)).toEqual(["Session coach"]);
+	}, 15_000);
+
 	it("applies a complex temporary roster including coach without persisting anything", async () => {
 		const temp = TempDir.createSync("@pi-advisor-roster-");
 		const watchdog = temp.join("WATCHDOG.yml");
@@ -475,14 +513,18 @@ describe("advisor roster coordinator", () => {
 			...rosterAnswers(request, {}),
 			cadence_ghost: "agent-end",
 		}));
-		await new AdvisorRosterCoordinator(invalid.host).beginTask("task");
+		await expect(new AdvisorRosterCoordinator(invalid.host).beginTask("task")).rejects.toBeInstanceOf(
+			AdvisorRosterUnavailableError,
+		);
 		expect(warn).toHaveBeenCalledWith(expect.stringContaining("answered invalidly"), expect.anything());
 	});
 
 	it("keeps the task window anchored across an in-place rewrite", async () => {
 		const history = [fixtureMessage({ role: "user", content: "old task", timestamp: 1 })];
 		const current = fixtureMessage({ role: "user", content: "do the work", timestamp: 2 });
-		const { host, messages } = createHost(CATALOG, MANUAL, () => ({}), undefined, { messages: history });
+		const { host, messages } = createHost(CATALOG, MANUAL, request => rosterAnswers(request, {}), undefined, {
+			messages: history,
+		});
 		const coordinator = new AdvisorRosterCoordinator(host);
 		await coordinator.beginTask("do the work");
 		messages.push(current);
@@ -496,7 +538,9 @@ describe("advisor roster coordinator", () => {
 			fixtureMessage({ role: "user", content: "old task", timestamp: 1 }),
 			fixtureMessage({ role: "assistant", content: [{ type: "text", text: "old work" }], timestamp: 2 }),
 		];
-		const { host, messages } = createHost(CATALOG, MANUAL, () => ({}), undefined, { messages: history });
+		const { host, messages } = createHost(CATALOG, MANUAL, request => rosterAnswers(request, {}), undefined, {
+			messages: history,
+		});
 		const coordinator = new AdvisorRosterCoordinator(host);
 		await coordinator.beginTask("new task");
 		const previousMessages = messages.slice();
@@ -523,7 +567,7 @@ describe("advisor roster coordinator", () => {
 			content: [{ type: "text", text: "task work" }],
 			timestamp: 4,
 		});
-		const { host, messages } = createHost(CATALOG, MANUAL, () => ({}), undefined, {
+		const { host, messages } = createHost(CATALOG, MANUAL, request => rosterAnswers(request, {}), undefined, {
 			messages: [oldTask, oldWork],
 		});
 		const coordinator = new AdvisorRosterCoordinator(host);
@@ -543,7 +587,9 @@ describe("advisor roster coordinator", () => {
 	it("anchors at a surviving custom task message rebuilt as a fresh object", async () => {
 		const oldTask = fixtureMessage({ role: "user", content: "old task", timestamp: 1 });
 		const taskNote = fixtureMessage({ role: "custom", customType: "skill", content: "task skill", timestamp: 3 });
-		const { host, messages } = createHost(CATALOG, MANUAL, () => ({}), undefined, { messages: [oldTask] });
+		const { host, messages } = createHost(CATALOG, MANUAL, request => rosterAnswers(request, {}), undefined, {
+			messages: [oldTask],
+		});
 		const coordinator = new AdvisorRosterCoordinator(host);
 		await coordinator.beginTask("do the work");
 		messages.push(taskNote);
@@ -1253,6 +1299,71 @@ describe("advisor roster final fallback and merge windows", () => {
 		]);
 		expect(advisor.calls.length).toBeLessThanOrEqual(1);
 	});
+
+	it("skips the manual retrospective when the final judge is exhausted", async () => {
+		const { advisor } = await setup();
+		const judge = installJudge((request, boundary) => {
+			if (boundary === "task-start") return rosterAnswers(request, { coach: "agent-end" });
+			throw new JudgmentUnavailableError("judgment: every judge candidate failed", ["x/y: 503 Service Unavailable"]);
+		});
+		await session!.prompt("do the work");
+		expect(judge.calls()).toBe(2);
+		expect(advisor.calls).toHaveLength(0);
+		expect(session!.getAdvisorStatusOverview().advisors.map(entry => entry.name)).toEqual([
+			"Constructive critic",
+			"Session coach",
+		]);
+	});
+
+	it.each([
+		["a rate-limit reason", "openrouter/m: 429 Rate limit exceeded"],
+		[
+			"an empty-output reason",
+			"google-gemini-cli/g: Cloud Code Assist API returned a thought-only response without final output",
+		],
+	])("stops a phase-boundary roster exhaustion with %s without resuming the primary turn", async (_label, reason) => {
+		const noop: AgentTool = {
+			name: "noop",
+			label: "Noop",
+			description: "noop",
+			parameters: type({}),
+			execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+		};
+		await setup({
+			tools: [noop],
+			settings: { "retry.enabled": true, "retry.baseDelayMs": 1 },
+			primaryResponses: [
+				{ content: [{ type: "toolCall", name: "noop", arguments: {} }] },
+				{ content: ["primary complete after stop"] },
+			],
+		});
+		installJudge(request => rosterAnswers(request, {}));
+		const preparePhase = vi
+			.spyOn(AdvisorRosterCoordinator.prototype, "preparePhaseRoster")
+			.mockImplementation(async () => {
+				throw new AdvisorRosterUnavailableError("phase", [reason]);
+			});
+		await session!.prompt("do the work");
+		const assistants = session!.agent.state.messages.filter(message => message.role === "assistant");
+		expect(preparePhase).toHaveBeenCalledTimes(1);
+		expect(
+			assistants.some(message =>
+				message.content.some(block => block.type === "text" && block.text === "primary complete after stop"),
+			),
+		).toBe(false);
+		expect(assistants.at(-1)?.stopReason).toBe("error");
+	});
+
+	it("hands the typed prompt back when the task-start roster is exhausted", async () => {
+		await setup();
+		installJudge(() => {
+			throw new JudgmentUnavailableError("judgment: every judge candidate failed", ["x/y: 503 Service Unavailable"]);
+		});
+		const dropped: unknown[] = [];
+		session!.setPromptDropped(prompt => dropped.push(prompt));
+		await session!.prompt("please keep this text").catch(() => undefined);
+		expect(dropped).toHaveLength(1);
+	});
 });
 
 describe("advisor roster queued follow-up tasks", () => {
@@ -1474,5 +1585,485 @@ describe("advisor roster queued follow-up tasks", () => {
 
 		expect(session.getAdvisorStatusOverview().advisors.map(entry => entry.name)).toEqual(["Manual critic"]);
 		expect(advisor.calls).toHaveLength(0);
+	});
+
+	it("stops a queued follow-up whose task-start roster is exhausted without re-judging it", async () => {
+		tempDir = TempDir.createSync("@pi-advisor-roster-queued-stop-");
+		const agentDir = path.join(tempDir.path(), "agent");
+		const cwd = path.join(tempDir.path(), "project");
+		fs.mkdirSync(path.join(agentDir, "personas"), { recursive: true });
+		fs.mkdirSync(cwd, { recursive: true });
+		fs.writeFileSync(
+			path.join(agentDir, "personas", "catalog.yml"),
+			["personas:", "  - slug: security", "    label: Security reviewer", "    prompt: security.md", ""].join("\n"),
+			"utf8",
+		);
+		setAgentDir(agentDir);
+		authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const settings = Settings.isolated({
+			"advisor.enabled": true,
+			"compaction.enabled": false,
+			"retry.enabled": true,
+			"retry.baseDelayMs": 1,
+			"todo.enabled": false,
+		});
+		settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		const primary = createMockModel({ provider: "anthropic", responses: [{ content: ["done"] }] });
+		const advisor = createMockModel({ provider: "anthropic", responses: [{ content: ["reviewed"] }] });
+		session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: primary, systemPrompt: [], tools: [] },
+				streamFn: primary.stream,
+			}),
+			sessionManager: SessionManager.inMemory(cwd),
+			settings,
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			advisorTools: fixedAdvisorTools(),
+			advisorConfigs: [{ name: "Manual critic", model: "@advisor", reviewMode: "turn", reviewInterval: 3 }],
+			advisorStreamFn: advisor.stream,
+		});
+		const beginTask = vi.spyOn(AdvisorRosterCoordinator.prototype, "beginTask").mockImplementation(async () => {
+			throw new AdvisorRosterUnavailableError("task-start", ["x/y: 503 Service Unavailable"]);
+		});
+		const prepare = session.agent.prepareQueuedMessages;
+		if (!prepare) throw new Error("Session queue preparation was not installed");
+		const queued: AgentMessage = {
+			role: "user",
+			content: [{ type: "text", text: "queued task" }],
+			timestamp: Date.now(),
+		};
+		await expect(prepare([queued], new AbortController().signal, "followUp")).rejects.toBeInstanceOf(
+			AdvisorRosterUnavailableError,
+		);
+		expect(beginTask).toHaveBeenCalledTimes(1);
+		expect(primary.calls).toHaveLength(0);
+		expect(advisor.calls).toHaveLength(0);
+	});
+});
+
+describe("advisor roster exhaustion, retry, and notifier", () => {
+	type Step = ((request: JudgmentRequest<Questions>) => Record<string, string>) | { unavailable: string[] };
+
+	/** Plays one scripted outcome per judge call; the last outcome repeats. */
+	function scriptedJudge(script: Step[], onCall?: (request: JudgmentRequest<Questions>) => void): Judge {
+		let calls = 0;
+		return {
+			label: "scripted judge",
+			async judge<Q extends Questions>(request: JudgmentRequest<Q>): Promise<JudgmentResult<Q>> {
+				const step = script[Math.min(calls++, script.length - 1)];
+				onCall?.(request as JudgmentRequest<Questions>);
+				if (typeof step !== "function") {
+					throw new JudgmentUnavailableError("every candidate failed", step.unavailable);
+				}
+				return makeJudge(step).judge(request);
+			},
+		};
+	}
+
+	const answer = (request: JudgmentRequest<Questions>) => rosterAnswers(request, { coach: "agent-end" });
+	const invalid = (request: JudgmentRequest<Questions>) => ({
+		...rosterAnswers(request, {}),
+		cadence_ghost: "agent-end",
+	});
+	const phaseEnd = (request: JudgmentRequest<Questions>) =>
+		rosterAnswers(request, { coach: "agent-end" }, { expiry: "phase-end" });
+
+	let tempDir: TempDir | undefined;
+	afterEach(async () => {
+		await tempDir?.remove();
+		tempDir = undefined;
+	});
+
+	function hostWith(script: Step[], settings: Record<string, unknown> = {}, onCall?: () => void) {
+		const made = createHost(CATALOG, MANUAL, () => ({}));
+		made.host.settings = Settings.isolated({ "advisor.enabled": true, ...settings });
+		const judge = scriptedJudge(script, onCall ? () => onCall() : undefined);
+		made.host.createJudge = () => judge;
+		return made;
+	}
+
+	it("stops at task start when every candidate fails, reports once, and applies nothing", async () => {
+		const onUnavailable = vi.fn();
+		const { host, applied } = hostWith([{ unavailable: ["native: timeout 1b", "chat: 503 1b"] }]);
+		host.onUnavailable = onUnavailable;
+		await expect(new AdvisorRosterCoordinator(host).beginTask("task")).rejects.toBeInstanceOf(
+			AdvisorRosterUnavailableError,
+		);
+		expect(applied).toHaveLength(0);
+		expect(onUnavailable).toHaveBeenCalledTimes(1);
+		expect(onUnavailable).toHaveBeenCalledWith({
+			boundary: "task-start",
+			reasons: ["native: timeout 1b", "chat: 503 1b"],
+		});
+	});
+
+	it("stops at a phase boundary with the manual roster restored and one report", async () => {
+		const onUnavailable = vi.fn();
+		const { host, applied } = hostWith([phaseEnd, { unavailable: ["native: timeout 1c"] }]);
+		host.onUnavailable = onUnavailable;
+		const coordinator = new AdvisorRosterCoordinator(host);
+		await coordinator.beginTask("task");
+		expect(applied).toHaveLength(1);
+		coordinator.noteTodoPhases([{ name: "Phase 2", tasks: [{ content: "x", status: "pending" }] }]);
+		await expect(coordinator.preparePhaseRoster([])).rejects.toBeInstanceOf(AdvisorRosterUnavailableError);
+		expect(applied).toHaveLength(2);
+		expect(applied[1].configs.map(config => config.name)).toEqual(MANUAL.map(config => config.name));
+		expect(onUnavailable).toHaveBeenCalledTimes(1);
+		expect(onUnavailable).toHaveBeenCalledWith(expect.objectContaining({ boundary: "phase" }));
+	});
+
+	it("restores the manual roster at the final boundary with one report and no retrospective", async () => {
+		const onUnavailable = vi.fn();
+		const { host, applied } = hostWith([phaseEnd, { unavailable: ["native: timeout 1d"] }]);
+		host.onUnavailable = onUnavailable;
+		const coordinator = new AdvisorRosterCoordinator(host);
+		await coordinator.beginTask("task");
+		expect(applied).toHaveLength(1);
+		expect(await coordinator.prepareFinalRoster([])).toBe(0);
+		expect(applied).toHaveLength(2);
+		expect(applied[1].configs.map(config => config.name)).toEqual(MANUAL.map(config => config.name));
+		expect(onUnavailable).toHaveBeenCalledTimes(1);
+		expect(onUnavailable).toHaveBeenCalledWith(expect.objectContaining({ boundary: "final" }));
+	});
+
+	it("sends a plain-text body with session, cwd, boundary, failed candidates, and time on stdin", async () => {
+		tempDir = TempDir.createSync("@pi-advisor-roster-body-");
+		const file = path.join(tempDir.path(), "body.txt");
+		await notifyAdvisorRosterUnavailable(["sh", "-c", `cat >> ${file}`], {
+			boundary: "phase",
+			reasons: ["native: timeout body-test"],
+			sessionId: "session-body",
+			cwd: "/work/body",
+			at: new Date("2026-12-02T10:00:00.000Z"),
+		});
+		const body = fs.readFileSync(file, "utf8");
+		expect(body).toBe(
+			formatAdvisorRosterFailure({
+				boundary: "phase",
+				reasons: ["native: timeout body-test"],
+				sessionId: "session-body",
+				cwd: "/work/body",
+				at: new Date("2026-12-02T10:00:00.000Z"),
+			}),
+		);
+		expect(body).toContain("Session: session-body");
+		expect(body).toContain("Working directory: /work/body");
+		expect(body).toContain("Boundary: phase");
+		expect(body).toContain("- native: timeout body-test");
+		expect(body).toContain("Time: 2026-12-02T10:00:00.000Z");
+		expect(body.trimStart().startsWith("{")).toBe(false);
+	});
+
+	it("notifies once for identical failure signatures inside the dedup window", async () => {
+		tempDir = TempDir.createSync("@pi-advisor-roster-dedup-");
+		const file = path.join(tempDir.path(), "dedup.txt");
+		const at = new Date("2026-12-02T11:00:00.000Z");
+		const event = { boundary: "task-start" as const, reasons: ["native: timeout dedup-1d"], at };
+		await notifyAdvisorRosterUnavailable(["sh", "-c", `cat >> ${file}`], event);
+		await notifyAdvisorRosterUnavailable(["sh", "-c", `cat >> ${file}`], event);
+		expect(fs.readFileSync(file, "utf8").match(/Advisor roster unavailable/g)).toHaveLength(1);
+	});
+
+	it("spawns nothing when the notifier setting is unset", async () => {
+		const spawn = vi.spyOn(Bun, "spawn");
+		await notifyAdvisorRosterUnavailable([], {
+			boundary: "task-start",
+			reasons: ["native: timeout unset-1f"],
+			at: new Date(),
+		});
+		expect(spawn).not.toHaveBeenCalled();
+	});
+
+	it("does not await the notifier, so a hung command cannot block the stop", async () => {
+		// The coordinator reports detached (void), so the stop resolves without waiting on a 30 s command.
+		const spawn = vi.spyOn(Bun, "spawn");
+		const { host } = hostWith([{ unavailable: ["native: timeout hang-1g"] }], {
+			"advisor.rosterFailureNotifyCommand": ["sh", "-c", "sleep 30"],
+		});
+		try {
+			await expect(new AdvisorRosterCoordinator(host).beginTask("task")).rejects.toBeInstanceOf(
+				AdvisorRosterUnavailableError,
+			);
+			expect(spawn).toHaveBeenCalledTimes(1);
+		} finally {
+			for (const result of spawn.mock.results) if (result.type === "return") result.value.kill();
+		}
+	});
+
+	it("aborts a pending roster judgment without reporting it unavailable or notifying", async () => {
+		const spawn = vi.spyOn(Bun, "spawn");
+		const onUnavailable = vi.fn();
+		const controller = new AbortController();
+		const started = Promise.withResolvers<void>();
+		const judge: Judge = {
+			label: "pending judge",
+			judge<Q extends Questions>(_request: JudgmentRequest<Q>, options?: JudgeOptions) {
+				const signal = options?.signal;
+				started.resolve();
+				return new Promise<JudgmentResult<Q>>((_resolve, reject) => {
+					signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+				});
+			},
+		};
+		const made = createHost(CATALOG, MANUAL, () => ({}));
+		made.host.settings = Settings.isolated({
+			"advisor.enabled": true,
+			"advisor.rosterFailureNotifyCommand": ["true"],
+		});
+		made.host.createJudge = () => judge;
+		made.host.onUnavailable = onUnavailable;
+		const pending = new AdvisorRosterCoordinator(made.host).beginTask("task", controller.signal);
+		await started.promise;
+		controller.abort(new Error("user aborted"));
+		await pending.catch(() => {});
+		expect(made.applied).toHaveLength(0);
+		expect(onUnavailable).not.toHaveBeenCalled();
+		expect(spawn).not.toHaveBeenCalled();
+		spawn.mockRestore();
+	});
+
+	it("retries one invalid answer and applies the valid retry", async () => {
+		let calls = 0;
+		const { host, applied } = hostWith([invalid, answer], {}, () => calls++);
+		await new AdvisorRosterCoordinator(host).beginTask("task");
+		expect(calls).toBe(2);
+		expect(applied).toHaveLength(1);
+	});
+
+	it("treats two invalid answers as unavailable and stops the task", async () => {
+		let calls = 0;
+		const onUnavailable = vi.fn();
+		const { host, applied } = hostWith([invalid, invalid], {}, () => calls++);
+		host.onUnavailable = onUnavailable;
+		await expect(new AdvisorRosterCoordinator(host).beginTask("task")).rejects.toBeInstanceOf(
+			AdvisorRosterUnavailableError,
+		);
+		expect(calls).toBe(2);
+		expect(applied).toHaveLength(0);
+		expect(onUnavailable).toHaveBeenCalledWith(
+			expect.objectContaining({
+				boundary: "task-start",
+				reasons: [expect.stringContaining("invalid answer after retry")],
+			}),
+		);
+	});
+
+	it("announces the judgment as pending before the judge runs", async () => {
+		const order: string[] = [];
+		const { host } = hostWith([answer], {}, () => order.push("judge"));
+		host.onJudgmentPending = () => order.push("pending");
+		await new AdvisorRosterCoordinator(host).beginTask("task");
+		expect(order).toEqual(["pending", "judge"]);
+	});
+
+	it("defaults the candidate ceiling to 120 s and reads an override", () => {
+		expect(cfgAdvisorRosterCandidateTimeoutMs.get(Settings.isolated({}))).toBe(120_000);
+		expect(
+			cfgAdvisorRosterCandidateTimeoutMs.get(Settings.isolated({ "advisor.rosterCandidateTimeoutMs": 5_000 })),
+		).toBe(5_000);
+	});
+});
+
+describe("advisor roster production judge wiring", () => {
+	/** Judge-role models on the openrouter-decisions wire; the network is stubbed below the decision path. */
+	function judgeModel(id: string): Model<Api> {
+		return {
+			...getBundledModel("anthropic", "claude-sonnet-4-6"),
+			id,
+			name: id,
+			api: "openrouter-decisions",
+			provider: "openrouter",
+			baseUrl: "http://judge.invalid",
+			kind: "judge",
+			reasoning: false,
+			input: ["text", "image"],
+		} as Model<Api>;
+	}
+
+	type WireQuestion = { name: string; type: string; criteria?: Record<string, unknown> };
+
+	function wireAnswer(question: WireQuestion) {
+		const values = Object.keys(question.criteria ?? {});
+		const choice =
+			question.name === "expiry"
+				? "task-end"
+				: question.name === "cadence_coach"
+					? "agent-end"
+					: values.includes("inherit")
+						? "inherit"
+						: "none";
+		return {
+			name: question.name,
+			type: "choice",
+			choice,
+			probabilities: values.map(value => ({ value, probability: value === choice ? 1 : 0 })),
+			confidence: 1,
+		};
+	}
+
+	/** Stubs `fetch` for the judge wire: `hang` waits for the request abort, `503` fails, otherwise answers. */
+	function stubWire(modes: Record<string, "hang" | "503" | "answer">): string[] {
+		const attempted: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (_url, init) => {
+				const body = JSON.parse(String(init?.body)) as { model: string; questions: Record<string, WireQuestion> };
+				attempted.push(body.model);
+				const mode = modes[body.model] ?? "answer";
+				if (mode === "hang") {
+					return await new Promise<Response>((_resolve, reject) => {
+						init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")));
+					});
+				}
+				if (mode === "503") return new Response("upstream 503", { status: 503 });
+				return Response.json({
+					model: body.model,
+					answers: Object.fromEntries(
+						Object.entries(body.questions).map(([name, question]) => [name, wireAnswer({ ...question, name })]),
+					),
+					usage: { input_tokens: 1, output_tokens: 1 },
+				});
+			}),
+		);
+		return attempted;
+	}
+
+	/** Real `#createJudge` wiring: no `createJudge` seam, judge role from settings, session model as last resort. */
+	function productionHost() {
+		const made = createHost(CATALOG, MANUAL, () => ({}));
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("openrouter", "loopback-key");
+		const registry = new ModelRegistry(authStorage, "/nonexistent/advisor-roster-wiring-models.yml");
+		vi.spyOn(registry, "getAvailable").mockReturnValue([
+			judgeModel("judge-primary"),
+			judgeModel("judge-backup"),
+			judgeModel("judge-session"),
+		]);
+		made.host.registry = registry;
+		made.host.sessionModel = () => judgeModel("judge-session");
+		made.host.settings = Settings.isolated({
+			"advisor.enabled": true,
+			"advisor.rosterCandidateTimeoutMs": 200,
+			modelRoles: { judge: "openrouter/judge-primary" },
+			"retry.fallbackChains": { judge: ["openrouter/judge-backup"] },
+		});
+		delete made.host.createJudge;
+		return made;
+	}
+
+	it("runs the production judge: the primary hits the configured ceiling, the session model answers, and the decision is reported", async () => {
+		const made = productionHost();
+		const onDecision = vi.fn();
+		made.host.onDecision = onDecision;
+		let attempted: string[] = [];
+		try {
+			attempted = stubWire({ "judge-primary": "hang", "judge-backup": "503" });
+			await new AdvisorRosterCoordinator(made.host).beginTask("task");
+		} finally {
+			vi.restoreAllMocks();
+		}
+		expect(attempted).toEqual(["judge-primary", "judge-backup", "judge-session"]);
+		expect(made.applied).toHaveLength(1);
+		expect(onDecision.mock.calls.map(([decision]) => [decision.model, decision.status])).toEqual([
+			["judge-primary", "error"],
+			["judge-session", "ok"],
+		]);
+	});
+
+	it("journals each roster decision into the session that judged it, including after newSession", async () => {
+		const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const tempDir = TempDir.createSync("@pi-advisor-roster-journal-");
+		const agentDir = path.join(tempDir.path(), "agent");
+		const cwd = path.join(tempDir.path(), "project");
+		fs.mkdirSync(path.join(agentDir, "personas"), { recursive: true });
+		fs.mkdirSync(cwd, { recursive: true });
+		fs.writeFileSync(
+			path.join(agentDir, "personas", "catalog.yml"),
+			[
+				"personas:",
+				"  - slug: coach",
+				"    label: Session coach",
+				"    prompt: coach.md",
+				"    reviewMode: agent-end",
+				"  - slug: critic",
+				"    label: Constructive critic",
+				"    prompt: critic.md",
+				"    reviewMode: turn",
+				"    reviewInterval: 3",
+				"",
+			].join("\n"),
+			"utf8",
+		);
+		setAgentDir(agentDir);
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("openrouter", "loopback-key");
+		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		vi.spyOn(registry, "getAvailable").mockReturnValue([judgeModel("judge-primary")]);
+		const settings = Settings.isolated({
+			"advisor.enabled": true,
+			"advisor.rosterCandidateTimeoutMs": 200,
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"todo.enabled": false,
+			modelRoles: { judge: "openrouter/judge-primary" },
+		});
+		settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		settings.setModelRole("advisor-coach", "@advisor");
+		settings.setModelRole("advisor-critic", "@advisor");
+		const primary = createMockModel({
+			provider: "anthropic",
+			responses: [{ content: ["primary complete"] }, { content: ["primary complete again"] }],
+		});
+		const advisor = createMockModel({
+			provider: "anthropic",
+			responses: [{ content: ["reviewed"] }, { content: ["reviewed"] }],
+		});
+		const session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: primary, systemPrompt: [], tools: [] },
+				streamFn: primary.stream,
+			}),
+			sessionManager: SessionManager.inMemory(cwd),
+			settings,
+			modelRegistry: registry,
+			advisorTools: fixedAdvisorTools(),
+			advisorStreamFn: advisor.stream,
+		});
+		function journaled(): JudgmentDecision[] {
+			const decisions: JudgmentDecision[] = [];
+			for (const entry of session.sessionManager.getEntries()) {
+				if (entry.type === "custom" && entry.customType === JUDGMENT_DECISION_ENTRY) {
+					decisions.push(entry.data as JudgmentDecision);
+				}
+			}
+			return decisions;
+		}
+		try {
+			const attempted = stubWire({});
+			await session.prompt("do the work");
+			const firstSessionId = session.sessionId;
+			const before = journaled();
+			expect(before.length).toBeGreaterThan(0);
+			expect(before.every(decision => decision.purpose === "advisor-roster")).toBe(true);
+
+			expect(await session.newSession()).toBe(true);
+			expect(session.sessionId).not.toBe(firstSessionId);
+			const callsBeforeSecond = attempted.length;
+			await session.prompt("do the work again");
+			expect(attempted.length).toBeGreaterThan(callsBeforeSecond);
+			const after = journaled();
+			expect(after.length).toBeGreaterThan(0);
+			expect(after.every(decision => decision.purpose === "advisor-roster")).toBe(true);
+		} finally {
+			await session.dispose();
+			authStorage.close();
+			await tempDir.remove();
+			if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+			__resetDirsFromEnvForTests();
+		}
 	});
 });

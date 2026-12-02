@@ -559,7 +559,7 @@ const TITLE_DRIFT_JUDGE_TIMEOUT_MS = 15_000;
 
 import { StallGuard, stalledWaiters } from "./stalled-waiters";
 import { LoopGuards, type StreamGuardsHost, StreamingEditGuard } from "./stream-guards";
-import { AdvisorRosterCoordinator, deliverAdvisorBoundary } from "./advisor-roster";
+import { AdvisorRosterCoordinator, AdvisorRosterUnavailableError, deliverAdvisorBoundary } from "./advisor-roster";
 import { AutoParallelCoordinator } from "./auto-parallel";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE, TodoTracker, type TodoTrackerHost } from "./todo-tracker";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "./ttsr-coordinator";
@@ -3071,8 +3071,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			registry: this.#modelRegistry,
 			sessionId: () => this.sessionId,
+			cwd: () => this.sessionManager.getCwd(),
 			telemetry: this.agent.telemetry,
 			onUsage: journalJudgmentUsage(this.sessionManager),
+			onDecision: d => journalJudgmentDecision(this.sessionManager)?.(d),
+			onUnavailable: ({ boundary, reasons }) =>
+				this.emitNotice(
+					"error",
+					`advisor roster unavailable at ${boundary}: ${reasons.join("; ") || "no judge candidate"}`,
+					"advisor-roster",
+				),
+			onJudgmentPending: () => this.emitNotice("info", "Choosing advisors…", "advisor-roster"),
 			sessionModel: () => this.model,
 			availableModels: () => this.#modelRegistry.getAvailable(),
 			isEnabled: () => this.#advisors.isAdvisorEnabled(),
@@ -5515,9 +5524,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// credential is still blocked or rotated exactly once.
 			await this.#recovery.recordUsageLimitOutcome(msg);
 
+			// An exhausted advisor judge chain is a deliberate stop: no handler below may replay or compact it.
+			const advisorRosterStop = this.#recovery.isAdvisorRosterStop(msg);
 			let compactionResult = COMPACTION_CHECK_NONE;
 			let checkedCompaction = false;
-			if (activeGoal) {
+			if (activeGoal && !advisorRosterStop) {
 				// Payload rejections and overflows the chain may take get a pre-compaction chain consult; checkCompaction()'s overflow path commits a remedy before returning (#9235).
 				if (
 					(AIError.isPayloadRejection(msg) || AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)) &&
@@ -5552,14 +5563,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 
-			if (await this.#recovery.handleUnexpectedAssistantStop(msg)) {
+			if (!advisorRosterStop && (await this.#recovery.handleUnexpectedAssistantStop(msg))) {
 				maintenanceRoute("unexpected-stop-handled");
 				endLoop({ continuing: true });
 				return;
 			}
 
 			const resolvedInterruptedToolTurn = this.#recovery.classifyResolvedInterruptedToolTurn(msg);
-			if (this.#recovery.isRetryableReasonlessAbort(msg) || resolvedInterruptedToolTurn === "reasonless-abort") {
+			if (
+				!advisorRosterStop &&
+				(this.#recovery.isRetryableReasonlessAbort(msg) || resolvedInterruptedToolTurn === "reasonless-abort")
+			) {
 				const didRetry = await this.#recovery.handleRetryableError(
 					msg,
 					resolvedInterruptedToolTurn === "reasonless-abort"
@@ -5581,7 +5595,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				endLoop(ttsrAbortPendingAtAgentEnd ? { continuing: true } : undefined);
 				return;
 			}
-			const requestBodyTimeoutRecovery = await this.#recovery.handleResponsesRequestBodyReadTimeout(msg);
+			const requestBodyTimeoutRecovery = advisorRosterStop
+				? undefined
+				: await this.#recovery.handleResponsesRequestBodyReadTimeout(msg);
 			if (requestBodyTimeoutRecovery === "handled-retry") {
 				maintenanceRoute("responses-request-body-timeout-retry");
 				endLoop({ continuing: true });
@@ -5598,7 +5614,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return;
 				}
 			}
-			const resumeResolvedStreamStall = resolvedInterruptedToolTurn === "stream-stall";
+			const resumeResolvedStreamStall = !advisorRosterStop && resolvedInterruptedToolTurn === "stream-stall";
 			if (!requestBodyTimeoutTerminal && (resumeResolvedStreamStall || this.#recovery.isRetryableError(msg))) {
 				const didRetry = await this.#recovery.handleRetryableError(
 					msg,
@@ -5608,14 +5624,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					endLoop({ continuing: true });
 					return;
 				}
-			} else if (!requestBodyTimeoutTerminal && this.#recovery.handleMalformedFunctionCallStop(msg)) {
+			} else if (
+				!requestBodyTimeoutTerminal &&
+				!advisorRosterStop &&
+				this.#recovery.handleMalformedFunctionCallStop(msg)
+			) {
 				// A malformed call with committed text cannot be replayed, but it
 				// never executed anything either: keep the turn and continue with a
 				// corrective reminder rather than stopping on a pinned error.
 				maintenanceRoute("malformed-function-call-handled");
 				endLoop({ continuing: true });
 				return;
-			} else if (!requestBodyTimeoutTerminal && this.#recovery.handleCommittedTextStreamStall(msg)) {
+			} else if (
+				!requestBodyTimeoutTerminal &&
+				!advisorRosterStop &&
+				this.#recovery.handleCommittedTextStreamStall(msg)
+			) {
 				// The stream died after text rendered: replay would duplicate it and
 				// a trailing assistant prefill is rejected, so keep the partial turn
 				// and continue from where it stopped.
@@ -9507,7 +9531,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 		} catch (error) {
 			turnError = error;
-			if (error instanceof AgentStartPolicyChangedError || error instanceof PromptPreflightError) {
+			if (
+				error instanceof AgentStartPolicyChangedError ||
+				error instanceof PromptPreflightError ||
+				error instanceof AdvisorRosterUnavailableError
+			) {
 				this.#reportDroppedPrompt(typedText, options, followUps);
 			}
 			throw error;
@@ -9816,10 +9844,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const rosterTask = this.#advisorRoster.beginTask(prompt, signal);
 			rosterTaskStarted = true;
 			await rosterTask.catch(error => {
+				this.#advisorRoster.restore();
+				// Every judge candidate failed: the queued task stops here, the manual roster is not applied.
+				if (error instanceof AdvisorRosterUnavailableError) throw error;
 				logger.warn("advisor roster judgment failed for a queued task; keeping the manual roster", {
 					error: error instanceof Error ? error.message : String(error),
 				});
-				this.#advisorRoster.restore();
 			});
 			const preparation = await this.#prepareAgentStart(message, prompt, images, generation, signal, "queued");
 			const decision = await autoPrewalk;
@@ -10028,10 +10058,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (userTask) {
 				advisorRosterArmed = true;
 				await this.#advisorRoster.beginTask(expandedText, setupAbort.signal).catch(error => {
+					this.#advisorRoster.restore();
+					// Every judge candidate failed: the task stops here, the manual roster is not applied.
+					if (error instanceof AdvisorRosterUnavailableError) throw error;
 					logger.warn("advisor roster judgment failed; keeping the manual roster", {
 						error: error instanceof Error ? error.message : String(error),
 					});
-					this.#advisorRoster.restore();
 				});
 			}
 			if (!(await logger.time("prompt:usagePreflight", () => this.#runUsageAwarePreflightForNextModelCall())))

@@ -31,14 +31,13 @@ import { loadPersonaCatalog, type PersonaCatalogEntry, type PersonaCatalogLoad }
 import { formatModelString, resolveModelOverride } from "../config/model-resolver";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
-import { resolveJudge, type JudgmentUsage } from "../judgment";
+import { cfgAdvisorRosterCandidateTimeoutMs, cfgAdvisorRosterFailureNotifyCommand } from "../advisor/settings";
+import { type JudgmentDecision, JudgmentUnavailableError, resolveJudge, type JudgmentUsage } from "../judgment";
 import questionFile from "../prompts/judge/advisor-roster.json" with { type: "json" };
 import { isAdvisorCard } from "./queued-messages";
 
 const QUESTIONS = judgeQuestions(questionFile);
 
-/** A judgment slower than this gives way to the manual roster; the task never waits on an advisor decision. */
-export const ADVISOR_ROSTER_TIMEOUT_MS = 4000;
 /** Model labels offered per advisor question; enough for a real session pool without an unbounded question set. */
 const MAX_MODEL_CHOICES = 24;
 /** Bounds on the task state the judge sees. */
@@ -515,8 +514,13 @@ export interface AdvisorRosterHost {
 	settings: Settings;
 	registry: ModelRegistry;
 	sessionId?(): string | undefined;
+	cwd?(): string | undefined;
 	telemetry?: AgentTelemetryConfig;
 	onUsage?: (usage: JudgmentUsage) => void;
+	onDecision?: (decision: JudgmentDecision) => void;
+	onUnavailable?: (event: { boundary: AdvisorRosterBoundary; reasons: readonly string[] }) => void;
+	/** Called once a judgment starts, so the host can show a pending status while the advisor roster is chosen. */
+	onJudgmentPending?: () => void;
 	sessionModel(): Model | undefined;
 	availableModels(): readonly Model[];
 	isEnabled(): boolean;
@@ -569,7 +573,10 @@ export interface AdvisorBoundaryDelivery {
  *   advisors exactly once, and restores the manual roster.
  *
  * A judge failure at the terminal boundary restores the manual roster and
- * returns to the unchanged cadence path, never to a select-none roster.
+ * returns to the unchanged cadence path, never to a select-none roster. When
+ * every candidate failed, the manual roster is restored and no retrospective
+ * runs: the task is complete, and the outage is reported once through
+ * `onUnavailable` and the notifier.
  */
 export async function deliverAdvisorBoundary(
 	coordinator: AdvisorRosterCoordinator,
@@ -632,7 +639,7 @@ export class AdvisorRosterCoordinator {
 		return this.#temporary;
 	}
 
-	/** Capture the manual roster and judge the task's opening roster. Never throws. */
+	/** Capture the manual roster and judge the task's opening roster. Throws AdvisorRosterUnavailableError when every candidate fails. */
 	async beginTask(task: string, signal?: AbortSignal): Promise<void> {
 		this.restore();
 		this.#manual = {
@@ -656,7 +663,9 @@ export class AdvisorRosterCoordinator {
 
 	/**
 	 * Re-judge at a todo phase boundary, but only at a turn boundary and only
-	 * when the active phase changed since the last judgment. Never throws.
+	 * when the active phase changed since the last judgment. Throws
+	 * {@link AdvisorRosterUnavailableError} when every candidate failed; the manual
+	 * roster is restored first so the stopped task never runs under a stale temporary roster.
 	 */
 	async preparePhaseRoster(messages: readonly AgentMessage[], signal?: AbortSignal): Promise<void> {
 		if (!this.#taskActive || !this.#phaseDirty || !this.#host.isEnabled()) return;
@@ -666,7 +675,13 @@ export class AdvisorRosterCoordinator {
 		if (this.#temporary && this.#temporaryExpiry === "task-end") return;
 		const catalog = await this.#loadCatalog();
 		if (!catalog) return;
-		const verdict = await this.#decide("phase", catalog, signal, messages);
+		let verdict: AdvisorRosterVerdict | undefined;
+		try {
+			verdict = await this.#decide("phase", catalog, signal, messages);
+		} catch (error) {
+			this.restore();
+			throw error;
+		}
 		if (verdict) this.#applyOrRestore(catalog, verdict);
 		else this.restore();
 	}
@@ -675,7 +690,8 @@ export class AdvisorRosterCoordinator {
 	 * Judge the final boundary and apply the retrospective roster. Returns the
 	 * number of advisors to dispatch (possibly zero, a deliberate suspension);
 	 * `undefined` means the judge failed and the manual roster is live for the
-	 * normal cadence.
+	 * normal cadence. When every candidate failed, the manual roster is restored
+	 * and `0` returned: the task is complete, so no retrospective runs.
 	 */
 	async prepareFinalRoster(messages: readonly AgentMessage[], signal?: AbortSignal): Promise<number | undefined> {
 		if (!this.#taskActive) {
@@ -691,7 +707,14 @@ export class AdvisorRosterCoordinator {
 			this.#restoreForFinalFallback();
 			return undefined;
 		}
-		const verdict = await this.#decide("final", catalog, signal, messages);
+		let verdict: AdvisorRosterVerdict | undefined;
+		try {
+			verdict = await this.#decide("final", catalog, signal, messages);
+		} catch (error) {
+			if (!(error instanceof AdvisorRosterUnavailableError)) throw error;
+			this.restore();
+			return 0;
+		}
 		if (!verdict) {
 			this.#restoreForFinalFallback();
 			return undefined;
@@ -837,7 +860,10 @@ export class AdvisorRosterCoordinator {
 		}
 	}
 
-	/** Judge one boundary. A rejection, timeout, empty catalog, or malformed answer resolves undefined. */
+	/**
+	 * Judge one boundary. Resolves undefined when the judge cannot be created, rejects,
+	 * or answers unusably. Throws AdvisorRosterUnavailableError when every candidate failed.
+	 */
 	async #decide(
 		boundary: AdvisorRosterBoundary,
 		catalog: readonly PersonaCatalogEntry[],
@@ -877,29 +903,76 @@ export class AdvisorRosterCoordinator {
 			askExpiry: boundary !== "final",
 		});
 		if (!built) return undefined;
-		const timeout = AbortSignal.timeout(ADVISOR_ROSTER_TIMEOUT_MS);
-		const options = { signal: signal ? AbortSignal.any([signal, timeout]) : timeout };
+		const options = { signal };
+		let judge: Judge;
 		try {
-			const judge = host.createJudge?.() ?? this.#createJudge();
-			const result: JudgmentResult<Questions> = await judge.judge(built.request, options);
-			return parseAdvisorRosterVerdict(
-				{
-					catalog,
-					manual,
-					modelChoices: built.modelChoices,
-					defaultExpiry: "task-end",
-					askExpiry: boundary !== "final",
-					validateModel: selector => this.#validModel(selector),
-				},
-				result.answers,
-			);
+			judge = host.createJudge?.() ?? this.#createJudge();
 		} catch (error) {
-			logger.warn("advisor roster: judge unavailable or answered invalidly; keeping the manual roster", {
+			logger.warn("advisor roster: judge could not be created; keeping the manual roster", {
 				boundary,
 				error: error instanceof Error ? error.message : String(error),
 			});
 			return undefined;
 		}
+		host.onJudgmentPending?.();
+		// A malformed or invalid answer gets one retry of the full judgment; a second one counts as unavailable.
+		let invalid: AdvisorRosterError | undefined;
+		for (let attempt = 1; attempt <= 2; attempt++) {
+			let result: JudgmentResult<Questions>;
+			try {
+				result = await judge.judge(built.request, options);
+			} catch (error) {
+				if (error instanceof JudgmentUnavailableError) return this.#unavailable(boundary, error.reasons);
+				logger.warn("advisor roster: judge unavailable; keeping the manual roster", {
+					boundary,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return undefined;
+			}
+			try {
+				return parseAdvisorRosterVerdict(
+					{
+						catalog,
+						manual,
+						modelChoices: built.modelChoices,
+						defaultExpiry: "task-end",
+						askExpiry: boundary !== "final",
+						validateModel: selector => this.#validModel(selector),
+					},
+					result.answers,
+				);
+			} catch (error) {
+				if (!(error instanceof AdvisorRosterError)) {
+					logger.warn("advisor roster: judge answered unusably; keeping the manual roster", {
+						boundary,
+						error: error instanceof Error ? error.message : String(error),
+					});
+					return undefined;
+				}
+				invalid = error;
+				logger.warn("advisor roster: judge answered invalidly", { boundary, attempt, error: error.message });
+			}
+		}
+		return this.#unavailable(boundary, [`invalid answer after retry: ${invalid?.message ?? "unknown"}`]);
+	}
+
+	/** Judge chain exhausted: report it, then throw so each boundary decides (task start and phase stop; final restores). */
+	#unavailable(boundary: AdvisorRosterBoundary, reasons: readonly string[]): never {
+		this.#reportUnavailable(boundary, reasons);
+		throw new AdvisorRosterUnavailableError(boundary, reasons);
+	}
+
+	/** Record an exhausted judge chain: log it, emit the onUnavailable event, and run the configured notifier. */
+	#reportUnavailable(boundary: AdvisorRosterBoundary, reasons: readonly string[]): void {
+		logger.warn("advisor roster: every judge candidate failed", { boundary, reasons });
+		this.#host.onUnavailable?.({ boundary, reasons });
+		void notifyAdvisorRosterUnavailable(cfgAdvisorRosterFailureNotifyCommand.get(this.#host.settings), {
+			boundary,
+			reasons,
+			sessionId: this.#host.sessionId?.(),
+			cwd: this.#host.cwd?.(),
+			at: new Date(),
+		});
 	}
 
 	#createJudge(): Judge {
@@ -909,7 +982,10 @@ export class AdvisorRosterCoordinator {
 			sessionModel: this.#host.sessionModel(),
 			sessionId: this.#host.sessionId?.(),
 			purpose: "advisor-roster",
+			attemptTimeoutMs: cfgAdvisorRosterCandidateTimeoutMs.get(this.#host.settings),
+			sessionFallback: "always",
 			onUsage: this.#host.onUsage,
+			onDecision: this.#host.onDecision,
 			telemetry: this.#host.telemetry,
 		});
 	}

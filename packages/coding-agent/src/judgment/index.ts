@@ -95,6 +95,20 @@ export interface JudgmentUsage {
 	judgment?: JudgmentRecord;
 }
 
+/**
+ * Thrown when no judge candidate could answer: every candidate failed, timed out, or was unavailable.
+ * Distinct from a judge rejection of the request, so a caller can stop on exhaustion alone.
+ */
+export class JudgmentUnavailableError extends Error {
+	/** Each candidate's skip or failure reason in attempt order; empty when no candidate existed. */
+	readonly reasons: readonly string[];
+	constructor(message: string, reasons: readonly string[] = []) {
+		super(message);
+		this.name = "JudgmentUnavailableError";
+		this.reasons = reasons;
+	}
+}
+
 export interface JudgeDeps {
 	settings: Settings;
 	registry: ModelRegistry;
@@ -127,6 +141,13 @@ export interface JudgeDeps {
 	 * with role-value syntax; a selector matching nothing is logged once and ignored.
 	 */
 	leadModel?: string;
+	/**
+	 * Per-candidate ceiling in milliseconds. When set it replaces `judgment.attemptTimeoutMs`, applies to every
+	 * candidate kind (not only native ones), and a candidate that has not answered by then counts as failed.
+	 */
+	attemptTimeoutMs?: number;
+	/** `"always"` also appends the compatible session model when the chain has native candidates. */
+	sessionFallback?: "always";
 }
 
 /** Question wording as the trace records it: id, type, and a bounded single-line summary. */
@@ -347,15 +368,16 @@ function cachedJudgeRoleChain(
 	return entry;
 }
 
-/** Append a compatible session model when no candidate is native and the chain does not already route to it. */
+/** Append a compatible session model when the chain has no native candidate (or `always`) and does not already route to it. */
 function withSessionFallback(
 	candidates: RoleChainCandidate[],
 	sessionModel: Model | undefined,
 	requiresImages = false,
+	always = false,
 ): RoleChainCandidate[] {
 	if (
 		!sessionModel ||
-		candidates.some(candidate => kindOf(candidate) === "native") ||
+		(!always && candidates.some(candidate => kindOf(candidate) === "native")) ||
 		(requiresImages && !supportsImageJudgment(sessionModel))
 	) {
 		return candidates;
@@ -703,37 +725,43 @@ export class ChainJudge implements Judge {
 	): Promise<T> {
 		const requiresImages = (request?.images?.length ?? 0) > 0;
 		const signal = options.signal;
-		const timeoutMs = cfgJudgmentAttemptTimeoutMs.get(this.#deps.settings);
+		const timeoutMs = this.#deps.attemptTimeoutMs ?? cfgJudgmentAttemptTimeoutMs.get(this.#deps.settings);
+		const guarded = this.#deps.attemptTimeoutMs !== undefined;
 		let lastFailure: string | undefined;
 		let lastUnavailable: string | undefined;
+		const reasons: string[] = [];
+		const unavailable = (reason: string): void => {
+			lastUnavailable = reason;
+			reasons.push(reason);
+		};
 		let compatibleCandidate = false;
 		let unsupportedCandidate = false;
 		const candidates = this.#resolveCandidates(request);
 		const rejections = this.#rejections();
 		const timeouts = this.#timeouts();
-		// A slow judge only gives way to a fallback the user configured: the per-attempt deadline and the
-		// timed-out-route skip apply while an explicit candidate remains, and a timeout never hands the work
-		// to an implicit (priority-default or session) candidate.
+		// A slow judge only gives way to a configured fallback: the attempt deadline and the timed-out-route skip
+		// apply while an explicit candidate remains, and a timeout never hands the work to an implicit candidate.
+		// A caller ceiling (`guarded`) applies to every candidate and lets the chain fall through past timeouts.
 		const lastExplicitIndex = candidates.findLastIndex(candidate => candidate.explicit);
 		let timedOutBefore = false;
 		for (const [index, candidate] of candidates.entries()) {
 			if (signal?.aborted) {
 				throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("judgment aborted");
 			}
-			if (timedOutBefore && !candidate.explicit) continue;
-			const configuredFallbackRemains = index < lastExplicitIndex;
+			if (timedOutBefore && !candidate.explicit && !guarded) continue;
+			const timeoutApplies = guarded || index < lastExplicitIndex;
 			const identity = formatModelStringWithRouting(candidate.model);
 			const rejection = rejections.get(identity);
 			if (rejection !== undefined) {
 				if (rejection.until > Date.now()) {
-					lastUnavailable = `${identity} ${rejection.reason} recently`;
+					unavailable(`${identity} ${rejection.reason} recently`);
 					continue;
 				}
 				rejections.delete(identity);
 			}
 			const timeoutKey = `${this.#deps.sessionId ?? ""}\0${identity}`;
-			if (configuredFallbackRemains && (timeouts.get(timeoutKey) ?? 0) > Date.now()) {
-				lastUnavailable = `${identity} timed out recently`;
+			if (timeoutApplies && (timeouts.get(timeoutKey) ?? 0) > Date.now()) {
+				unavailable(`${identity} timed out recently`);
 				timedOutBefore = true;
 				continue;
 			}
@@ -744,16 +772,16 @@ export class ChainJudge implements Judge {
 			try {
 				// Image fitting is local work, not evidence that a provider route has stalled.
 				const prepared = prepare ? await untilAborted(signal, () => prepare(candidate.model, kind)) : undefined;
-				timeout = kind === "native" && configuredFallbackRemains ? AbortSignal.timeout(timeoutMs) : undefined;
+				timeout = timeoutApplies && (guarded || kind === "native") ? AbortSignal.timeout(timeoutMs) : undefined;
 				const candidateSignal = timeout ? (signal ? AbortSignal.any([signal, timeout]) : timeout) : signal;
 				const judge = await untilAborted(candidateSignal, () => this.#createJudge(candidate, candidateSignal));
 				if (!judge) {
-					lastUnavailable = `no API key for ${candidate.model.provider}/${candidate.model.id}`;
+					unavailable(`no API key for ${candidate.model.provider}/${candidate.model.id}`);
 					continue;
 				}
 				if (requiresImages && judge.supportsImages !== true) {
 					unsupportedCandidate = true;
-					lastUnavailable = `${identity} does not support image inputs`;
+					unavailable(`${identity} does not support image inputs`);
 					continue;
 				}
 				compatibleCandidate = true;
@@ -776,6 +804,7 @@ export class ChainJudge implements Judge {
 					timedOutBefore = true;
 				}
 				lastFailure = error instanceof Error ? error.message : String(error);
+				reasons.push(`${identity}: ${lastFailure}`);
 				logger.warn("judgment candidate failed", {
 					candidate: identity,
 					status: AIError.status(error),
@@ -791,16 +820,20 @@ export class ChainJudge implements Judge {
 			}
 		}
 		if (requiresImages && !compatibleCandidate && unsupportedCandidate) {
-			throw new Error("judgment: no compatible judge candidate supports images");
+			throw new JudgmentUnavailableError("judgment: no compatible judge candidate supports images");
 		}
 		if (candidates.length === 0) {
 			if (request && asksForBoxes(request.questions)) {
-				throw new Error("judgment: no judge candidate answers box questions");
+				throw new JudgmentUnavailableError("judgment: no judge candidate answers box questions");
 			}
-			if (requiresImages) throw new Error("judgment: no compatible judge candidate supports images");
-			throw new Error("judgment: no judge model available");
+			if (requiresImages)
+				throw new JudgmentUnavailableError("judgment: no compatible judge candidate supports images");
+			throw new JudgmentUnavailableError("judgment: no judge model available");
 		}
-		throw new Error(`judgment: every judge candidate failed: ${lastFailure ?? lastUnavailable ?? "unknown error"}`);
+		throw new JudgmentUnavailableError(
+			`judgment: every judge candidate failed: ${lastFailure ?? lastUnavailable ?? "unknown error"}`,
+			reasons,
+		);
 	}
 
 	/** Attribute one attempt: the ledger unless answered wholly from cache, and one telemetry span. */
@@ -956,19 +989,21 @@ export class ChainJudge implements Judge {
 				candidate => nativeJudgmentSupportsBoxes(candidate.model) && nativeTakesImages(candidate.model, images),
 			);
 		}
-		// A configured `judge` role is authoritative: the session's own model is
-		// an unrelated selection and never stands in for an unavailable judge.
-		const fallbackModel = settings.getModelRole("judge") === undefined ? sessionModel : undefined;
+		// A configured `judge` role is authoritative: the session's own model is an unrelated selection and never
+		// stands in for an unavailable judge, unless `sessionFallback` is "always".
+		const always = this.#deps.sessionFallback === "always";
+		const fallbackModel = always || settings.getModelRole("judge") === undefined ? sessionModel : undefined;
 		if (images.length > 0) {
 			return withSessionFallback(
 				imageJudgeRoleChain(roleChain, images),
 				restricted ? sessionModel : fallbackModel,
 				true,
+				always,
 			);
 		}
-		if (restricted) return withSessionFallback(chain, sessionModel);
+		if (restricted) return withSessionFallback(chain, sessionModel, false, always);
 		if (chain === this.#candidates?.chain) return this.#candidates.list;
-		const list = withSessionFallback(chain, fallbackModel);
+		const list = withSessionFallback(chain, fallbackModel, false, always);
 		this.#candidates = { chain, list };
 		return list;
 	}

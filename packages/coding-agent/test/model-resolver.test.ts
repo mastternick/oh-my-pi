@@ -1032,7 +1032,6 @@ describe("role priorities and chains", () => {
 		expect(chain[0]!.thinkingLevel).toBe(Effort.Low);
 	});
 
-
 	test("judge defaults follow the @tiny/@smol/@default roles instead of matching Vertex `@default` ids", () => {
 		const vertex = roleChainModel("google-vertex", "claude-opus-4-8@default");
 		const small = roleChainModel("local", "qwen-small");

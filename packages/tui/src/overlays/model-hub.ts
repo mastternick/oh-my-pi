@@ -572,9 +572,7 @@ export class ModelHubComponent implements Component {
 	/** The opening online catalog refresh is still in flight (an empty scope then shows as loading). */
 	#catalogRefreshing = false;
 	#kindTabsMemo: { candidates: readonly ModelBrowserItem[]; tabs: TspPickerProps["tabs"] } | undefined;
-	#pickerRoleItems:
-		| { rows: readonly RolesRow[]; roles: RoleAssignments; items: readonly TspPickerItem[] }
-		| undefined;
+	#pickerRoleItems: { rows: readonly RolesRow[]; roles: RoleAssignments; items: readonly TspPickerItem[] } | undefined;
 	#pickerRolePreview:
 		| {
 				row: RolesRow | undefined;
@@ -4417,7 +4415,13 @@ export class ModelHubComponent implements Component {
 					items.push({ id, label: row.role, mono: true, icon: "git-branch", detail: "fallback chain" });
 					return;
 				case "fallback":
-					items.push({ id, label: `fallback: ${row.selector}`, mono: true, depth: 1, detail: `fallback ${row.chainIndex + 1}` });
+					items.push({
+						id,
+						label: `fallback: ${row.selector}`,
+						mono: true,
+						depth: 1,
+						detail: `fallback ${row.chainIndex + 1}`,
+					});
 					return;
 				case "compaction":
 					items.push({ id, label: row.compactor ?? "(itself)", mono: true, depth: 1, detail: "compaction" });

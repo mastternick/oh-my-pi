@@ -289,7 +289,6 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(session.model?.id).toBe(primary.id);
 	});
 
-
 	it("skips chain entries that do not resolve to a model", async () => {
 		const primary = getAnthropicModelOrThrow("claude-sonnet-4-5");
 		const fb = getAnthropicModelOrThrow("claude-sonnet-4-6");

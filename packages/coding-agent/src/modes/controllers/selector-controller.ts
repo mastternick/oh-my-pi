@@ -196,7 +196,10 @@ export class SelectorController {
 	#personaCatalog = new Map<string, PersonaCatalogEntry>();
 	#personaCatalogWarningShown = false;
 	/** Persona-style advisor children by child role: the defining entry, its scope, and its persona prompt. */
-	#advisorChildFacts = new Map<string, { advisor: AdvisorConfig; scope: AdvisorConfigScope; personaPrompt?: string }>();
+	#advisorChildFacts = new Map<
+		string,
+		{ advisor: AdvisorConfig; scope: AdvisorConfigScope; personaPrompt?: string }
+	>();
 
 	constructor(private ctx: InteractiveModeContext) {}
 	/**
@@ -533,36 +536,43 @@ export class SelectorController {
 					? `${defaultAdvisorModel.provider}/${defaultAdvisorModel.id}`
 					: undefined,
 			};
-			const overlay = new AdvisorConfigOverlayComponent(this.ctx.ui, deps, initialScope, initialDoc, {
-				loadDoc: async scope => loadWatchdogConfigFile(await resolveAdvisorConfigEditPath(scope, dirs)),
-				save: async (scope, doc) => {
-					const count = await this.#saveAdvisorDocAndApply(scope, doc, dirs, cwd, agentDir);
-					this.ctx.showStatus(
-						count > 0
-							? `Saved ${scope} WATCHDOG.yml — ${count} advisor${count === 1 ? "" : "s"} active.`
-							: `Saved ${scope} WATCHDOG.yml. Run /advisor on to activate the configured advisors.`,
-					);
-					this.ctx.ui.requestRender();
+			const overlay = new AdvisorConfigOverlayComponent(
+				this.ctx.ui,
+				deps,
+				initialScope,
+				initialDoc,
+				{
+					loadDoc: async scope => loadWatchdogConfigFile(await resolveAdvisorConfigEditPath(scope, dirs)),
+					save: async (scope, doc) => {
+						const count = await this.#saveAdvisorDocAndApply(scope, doc, dirs, cwd, agentDir);
+						this.ctx.showStatus(
+							count > 0
+								? `Saved ${scope} WATCHDOG.yml — ${count} advisor${count === 1 ? "" : "s"} active.`
+								: `Saved ${scope} WATCHDOG.yml. Run /advisor on to activate the configured advisors.`,
+						);
+						this.ctx.ui.requestRender();
+					},
+					close: done,
+					requestRender: () => this.ctx.ui.requestRender(),
+					notify: message => this.ctx.showStatus(message),
+					// Scope switches happen inside the overlay; the initial file's warnings
+					// were already shown above, so only newly activated files arrive here.
+					warn: message => this.ctx.showWarning(message),
+					getAdvisorStats: () => this.ctx.session.getAdvisorStats().advisors,
+					getUsageReports: async () => {
+						const reports = await this.ctx.session.fetchUsageReports?.();
+						return reports ? collapseSharedUsageReports(reports) : null;
+					},
+					getQuotaLimitFilter: (provider, sessionId) => {
+						const identity = this.ctx.session.modelRegistry.authStorage.oauth.identity(
+							provider,
+							sessionId ?? this.ctx.session.sessionId,
+						);
+						return identity ? (report, limit) => limitMatchesActiveAccount(report, limit, identity) : undefined;
+					},
 				},
-				close: done,
-				requestRender: () => this.ctx.ui.requestRender(),
-				notify: message => this.ctx.showStatus(message),
-				// Scope switches happen inside the overlay; the initial file's warnings
-				// were already shown above, so only newly activated files arrive here.
-				warn: message => this.ctx.showWarning(message),
-				getAdvisorStats: () => this.ctx.session.getAdvisorStats().advisors,
-				getUsageReports: async () => {
-					const reports = await this.ctx.session.fetchUsageReports?.();
-					return reports ? collapseSharedUsageReports(reports) : null;
-				},
-				getQuotaLimitFilter: (provider, sessionId) => {
-					const identity = this.ctx.session.modelRegistry.authStorage.oauth.identity(
-						provider,
-						sessionId ?? this.ctx.session.sessionId,
-					);
-					return identity ? (report, limit) => limitMatchesActiveAccount(report, limit, identity) : undefined;
-				},
-			}, initialAdvisorIndex >= 0 ? initialAdvisorIndex : undefined);
+				initialAdvisorIndex >= 0 ? initialAdvisorIndex : undefined,
+			);
 			const overlayHandle = this.ctx.ui.showOverlay(overlay, {
 				anchor: "bottom-center",
 				width: "100%",
@@ -938,7 +948,10 @@ export class SelectorController {
 	 * The defining scope is project when the project WATCHDOG.yml holds the entry (project overrides user
 	 * in discovery), else user. Renders read this cache; they never touch disk.
 	 */
-	async #setAdvisorChildFacts(advisors: AdvisorConfig[], dirs: { projectDir: string; agentDir: string }): Promise<void> {
+	async #setAdvisorChildFacts(
+		advisors: AdvisorConfig[],
+		dirs: { projectDir: string; agentDir: string },
+	): Promise<void> {
 		const [projectDoc, userDoc] = await Promise.all([
 			loadWatchdogConfigFile(await resolveAdvisorConfigEditPath("project", dirs)),
 			loadWatchdogConfigFile(await resolveAdvisorConfigEditPath("user", dirs)),

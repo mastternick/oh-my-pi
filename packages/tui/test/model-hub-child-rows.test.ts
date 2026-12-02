@@ -179,7 +179,11 @@ function createHub(setup: Setup): HubHarness {
 	const hub = new ModelHubComponent(tuiStub, source, registryStub, scoped, callbacks);
 	const lines = () => hub.render(120).map(line => line.replace(ANSI_PATTERN, ""));
 	return {
-		body: (width = 120) => hub.render(width).map(line => line.replace(ANSI_PATTERN, "")).join("\n"),
+		body: (width = 120) =>
+			hub
+				.render(width)
+				.map(line => line.replace(ANSI_PATTERN, ""))
+				.join("\n"),
 		lines,
 		describe: () => {
 			const root = hub.describe(pickerCx);

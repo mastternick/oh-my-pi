@@ -435,7 +435,10 @@ describe("SelectorController model selector writes", () => {
 				"      reviewInterval: 3",
 			].join("\n"),
 		);
-		await Bun.write(path.join(agentDir, "personas", "critic.md"), "You are a constructive critic.\nFlag weak claims.");
+		await Bun.write(
+			path.join(agentDir, "personas", "critic.md"),
+			"You are a constructive critic.\nFlag weak claims.",
+		);
 		await Bun.write(
 			path.join(tempDir.path(), "WATCHDOG.yml"),
 			[

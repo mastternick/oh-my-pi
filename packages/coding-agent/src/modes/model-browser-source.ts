@@ -8,11 +8,7 @@ import { buildServiceTierByFamily } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { describeModelCompactionPoint } from "../session/model-compaction-threshold";
 
-import {
-	cfgDisabledProviders,
-	cfgModelProviderOrder,
-	cfgModelRoleStorage,
-} from "../config/model-settings";
+import { cfgDisabledProviders, cfgModelProviderOrder, cfgModelRoleStorage } from "../config/model-settings";
 import { cfgCompactionModels } from "../session/context-settings";
 import {
 	cfgDefaultThinkingLevel,

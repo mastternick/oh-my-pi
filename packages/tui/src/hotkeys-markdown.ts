@@ -127,8 +127,14 @@ function hotkeyGroups(bindings: HotkeysMarkdownBindings): HotkeyGroup[] {
 				{ keys: [act("app.suspend")], action: "Suspend to background" },
 				{ keys: [act("app.display.reset")], action: "Reset terminal display" },
 				{ keys: [act("app.thinking.cycle")], action: "Cycle thinking level" },
-				{ keys: [act("app.model.cycleForward")], action: "Cycle active role chain (primary + configured fallbacks; wraps; session-only)" },
-				{ keys: [act("app.model.cycleBackward")], action: "Cycle active role chain backward (configured fallbacks; wraps; session-only)" },
+				{
+					keys: [act("app.model.cycleForward")],
+					action: "Cycle active role chain (primary + configured fallbacks; wraps; session-only)",
+				},
+				{
+					keys: [act("app.model.cycleBackward")],
+					action: "Cycle active role chain backward (configured fallbacks; wraps; session-only)",
+				},
 				{ keys: [act("app.model.selectTemporary")], action: "Select model (temporary)" },
 				{ keys: [act("app.model.select")], action: "Select model (set roles)" },
 				{ keys: [act("app.plan.toggle")], action: "Toggle plan mode" },

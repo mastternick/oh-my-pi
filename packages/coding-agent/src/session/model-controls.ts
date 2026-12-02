@@ -653,18 +653,21 @@ export class ModelControls {
 		return nextLevel;
 	}
 
-	/** Timeout (ms) for per-turn auto-thinking classification before falling back. */
-	static readonly #AUTO_THINKING_TIMEOUT_MS = 4000;
-
 	/**
 	 * Classify the current user turn and set the effective thinking level for it.
 	 * `solutionSpace` is a delegator's open-endedness description (task-spawned turns
 	 * only); when non-blank it is classified instead of `promptText`.
-	 * Bounded by a timeout + abort; on failure it preserves the last classified
-	 * level, or uses the provisional concrete level before the first resolution.
+	 * Unbounded: waits for the judge and is cancelled only by `signal` (the turn's prompt-setup abort, fired by
+	 * abort()/supersede). On failure it preserves the last classified level, or uses the provisional concrete
+	 * level before the first resolution.
 	 * Never throws into the turn, and never clears `#autoThinking`.
 	 */
-	async applyAutoThinkingLevel(promptText: string, generation: number, solutionSpace?: string): Promise<void> {
+	async applyAutoThinkingLevel(
+		promptText: string,
+		generation: number,
+		solutionSpace?: string,
+		signal?: AbortSignal,
+	): Promise<void> {
 		const model = this.#model;
 		if (!model?.reasoning) return;
 		// Models with reasoning but no controllable effort surface (devin-agent
@@ -682,8 +685,6 @@ export class ModelControls {
 			// to the highest supported level for this model.
 			resolved = clampAutoThinkingEffort(model, Effort.Max);
 		} else {
-			const controller = new AbortController();
-			const timer = setTimeout(() => controller.abort(), ModelControls.#AUTO_THINKING_TIMEOUT_MS);
 			const usageOwner = {
 				sessionId: this.#host.sessionManager.getSessionId(),
 				parentId: this.#host.sessionManager.getLeafId(),
@@ -697,7 +698,7 @@ export class ModelControls {
 						registry: this.#host.modelRegistry,
 						model,
 						sessionId: this.#host.sessionId(),
-						signal: controller.signal,
+						signal,
 						metadataResolver: provider => this.#host.agent.metadataForProvider(provider),
 						onUsage: usage => {
 							const entryId = this.#host.sessionManager.appendModelUsage(usage, usageOwner);
@@ -714,8 +715,6 @@ export class ModelControls {
 				logger.debug("auto-thinking: classification failed; using fallback level", {
 					error: error instanceof Error ? error.message : String(error),
 				});
-			} finally {
-				clearTimeout(timer);
 			}
 		}
 

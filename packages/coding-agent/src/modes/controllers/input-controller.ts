@@ -83,7 +83,6 @@ import { VideoError, buildVideoContactSheetPng, probeVideo } from "../../utils/v
 import { isVideoPath } from "@oh-my-pi/pi-tui/prompt/video";
 import { resizeImage } from "../../utils/image-resize";
 
-import { cfgCycleOrder } from "../../config/model-settings";
 import {
 	cfgBareExitOnEmptySession,
 	cfgBareSlashCommands,
@@ -3179,23 +3178,25 @@ export class InputController {
 
 	async cycleRoleModel(direction: "forward" | "backward" = "forward"): Promise<void> {
 		try {
-			const cycleOrder = cfgCycleOrder.get(settings);
-			const result = await this.ctx.viewSession.cycleRoleModels(cycleOrder, direction);
+			const result = await this.ctx.viewSession.cycleRoleChain(direction);
 			if (!result) {
-				this.ctx.showStatus("Only one role model available");
+				this.ctx.showStatus("No active model to cycle");
+				return;
+			}
+			if (result.models.length <= 1) {
+				this.ctx.showStatus(`No fallbacks for ${result.role}`);
 				return;
 			}
 
 			this.ctx.statusLine.invalidate();
 			this.ctx.updateEditorBorderColor();
 			// The status line already reports the resolved model + thinking level, so
-			// the cycle status is just a status-line-style chip track (active role
-			// filled), matching the plan-approval model slider. It renders into its
-			// own anchored container above the editor (cleared+rebuilt each cycle),
-			// so it updates in place instead of stacking duplicates in the scrollback.
+			// the cycle status is just a status-line-style chip track of the walked
+			// chain (active entry filled). It renders into its own anchored container
+			// above the editor (cleared+rebuilt each cycle), so it updates in place.
 			this.ctx.showModelCycleTrack(
-				cycleOrder.map(role => ({ label: role })),
-				cycleOrder.indexOf(result.role),
+				result.models.map(entry => ({ label: `${entry.model.provider}/${entry.model.id}` })),
+				result.currentIndex,
 			);
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));

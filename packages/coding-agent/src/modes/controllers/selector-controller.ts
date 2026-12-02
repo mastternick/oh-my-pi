@@ -11,6 +11,7 @@ import { getAgentDbPath, getProjectDir, logger, normalizePathForComparison, sani
 import {
 	ADVISOR_DEFAULT_TOOL_NAMES,
 	addAdvisorInstance,
+	advisorChildRole,
 	advisorReferencesRole,
 	discoverAdvisorConfigs,
 	loadPersonaCatalog,
@@ -21,7 +22,7 @@ import {
 	saveWatchdogConfigFile,
 } from "../../advisor";
 import { reset as resetCapabilities } from "../../capability";
-import type { AdvisorConfigScope, WatchdogConfigDoc } from "@oh-my-pi/pi-tui/overlays/advisor-config";
+import type { AdvisorConfig, AdvisorConfigScope, WatchdogConfigDoc } from "@oh-my-pi/pi-tui/overlays/advisor-config";
 import { showGitOverlay } from "../../cli/git-tui";
 import { formatLoginIdentity } from "../../cli/oauth-terminal";
 import {
@@ -194,6 +195,11 @@ export class SelectorController {
 	/** Personas loaded for the open model hub; `a` on `advisor` lists these. */
 	#personaCatalog = new Map<string, PersonaCatalogEntry>();
 	#personaCatalogWarningShown = false;
+	/** Persona-style advisor children by child role: the defining entry, its scope, and its persona prompt. */
+	#advisorChildFacts = new Map<
+		string,
+		{ advisor: AdvisorConfig; scope: AdvisorConfigScope; personaPrompt?: string }
+	>();
 
 	constructor(private ctx: InteractiveModeContext) {}
 	/**
@@ -477,10 +483,10 @@ export class SelectorController {
 		this.#mountMenu(menu, dashboard, () => this.#showFullscreenMenu(dashboard));
 	}
 
-	showAdvisorConfigure(): void {
+	showAdvisorConfigure(options: { scope?: AdvisorConfigScope; childRole?: string } = {}): void {
 		const cwd = this.ctx.sessionManager.getCwd();
 		const agentDir = this.ctx.settings.getAgentDir();
-		const initialScope: AdvisorConfigScope = "project";
+		const initialScope: AdvisorConfigScope = options.scope ?? "project";
 		void (async () => {
 			// "Project" scope edits the repo-root WATCHDOG.yml (the project-level file
 			// discovery walks), not the launch subdir — `getProjectDir()` is only cwd.
@@ -492,6 +498,10 @@ export class SelectorController {
 			}
 			const dirs = { projectDir, agentDir };
 			const initialDoc = await loadWatchdogConfigFile(await resolveAdvisorConfigEditPath(initialScope, dirs));
+			const childRole = options.childRole;
+			const initialAdvisorIndex = childRole
+				? initialDoc.advisors.findIndex(entry => advisorReferencesRole(entry, childRole))
+				: -1;
 			if (initialDoc.warnings?.length) {
 				this.ctx.showWarning(`WATCHDOG.yml: ${sanitizeDisplayWarnings(initialDoc.warnings).join("; ")}`);
 			}
@@ -526,36 +536,43 @@ export class SelectorController {
 					? `${defaultAdvisorModel.provider}/${defaultAdvisorModel.id}`
 					: undefined,
 			};
-			const overlay = new AdvisorConfigOverlayComponent(this.ctx.ui, deps, initialScope, initialDoc, {
-				loadDoc: async scope => loadWatchdogConfigFile(await resolveAdvisorConfigEditPath(scope, dirs)),
-				save: async (scope, doc) => {
-					const count = await this.#saveAdvisorDocAndApply(scope, doc, dirs, cwd, agentDir);
-					this.ctx.showStatus(
-						count > 0
-							? `Saved ${scope} WATCHDOG.yml — ${count} advisor${count === 1 ? "" : "s"} active.`
-							: `Saved ${scope} WATCHDOG.yml. Run /advisor on to activate the configured advisors.`,
-					);
-					this.ctx.ui.requestRender();
+			const overlay = new AdvisorConfigOverlayComponent(
+				this.ctx.ui,
+				deps,
+				initialScope,
+				initialDoc,
+				{
+					loadDoc: async scope => loadWatchdogConfigFile(await resolveAdvisorConfigEditPath(scope, dirs)),
+					save: async (scope, doc) => {
+						const count = await this.#saveAdvisorDocAndApply(scope, doc, dirs, cwd, agentDir);
+						this.ctx.showStatus(
+							count > 0
+								? `Saved ${scope} WATCHDOG.yml — ${count} advisor${count === 1 ? "" : "s"} active.`
+								: `Saved ${scope} WATCHDOG.yml. Run /advisor on to activate the configured advisors.`,
+						);
+						this.ctx.ui.requestRender();
+					},
+					close: done,
+					requestRender: () => this.ctx.ui.requestRender(),
+					notify: message => this.ctx.showStatus(message),
+					// Scope switches happen inside the overlay; the initial file's warnings
+					// were already shown above, so only newly activated files arrive here.
+					warn: message => this.ctx.showWarning(message),
+					getAdvisorStats: () => this.ctx.session.getAdvisorStats().advisors,
+					getUsageReports: async () => {
+						const reports = await this.ctx.session.fetchUsageReports?.();
+						return reports ? collapseSharedUsageReports(reports) : null;
+					},
+					getQuotaLimitFilter: (provider, sessionId) => {
+						const identity = this.ctx.session.modelRegistry.authStorage.oauth.identity(
+							provider,
+							sessionId ?? this.ctx.session.sessionId,
+						);
+						return identity ? (report, limit) => limitMatchesActiveAccount(report, limit, identity) : undefined;
+					},
 				},
-				close: done,
-				requestRender: () => this.ctx.ui.requestRender(),
-				notify: message => this.ctx.showStatus(message),
-				// Scope switches happen inside the overlay; the initial file's warnings
-				// were already shown above, so only newly activated files arrive here.
-				warn: message => this.ctx.showWarning(message),
-				getAdvisorStats: () => this.ctx.session.getAdvisorStats().advisors,
-				getUsageReports: async () => {
-					const reports = await this.ctx.session.fetchUsageReports?.();
-					return reports ? collapseSharedUsageReports(reports) : null;
-				},
-				getQuotaLimitFilter: (provider, sessionId) => {
-					const identity = this.ctx.session.modelRegistry.authStorage.oauth.identity(
-						provider,
-						sessionId ?? this.ctx.session.sessionId,
-					);
-					return identity ? (report, limit) => limitMatchesActiveAccount(report, limit, identity) : undefined;
-				},
-			});
+				initialAdvisorIndex >= 0 ? initialAdvisorIndex : undefined,
+			);
 			const overlayHandle = this.ctx.ui.showOverlay(overlay, {
 				anchor: "bottom-center",
 				width: "100%",
@@ -912,6 +929,7 @@ export class SelectorController {
 		// Re-discover the merged roster (project + user) so the live advisors
 		// reflect cross-level precedence, not just the edited file.
 		const discovered = await discoverAdvisorConfigs(cwd, agentDir);
+		await this.#setAdvisorChildFacts(discovered.advisors, dirs);
 		const count = this.ctx.session.applyAdvisorConfigs(
 			discovered.advisors,
 			discovered.sharedInstructions,
@@ -923,6 +941,74 @@ export class SelectorController {
 		}
 		this.ctx.ui.requestRender();
 		return count;
+	}
+
+	/**
+	 * Index persona-style advisor children by child role for the hub's info panel and scope-aware edit.
+	 * The defining scope is project when the project WATCHDOG.yml holds the entry (project overrides user
+	 * in discovery), else user. Renders read this cache; they never touch disk.
+	 */
+	async #setAdvisorChildFacts(
+		advisors: AdvisorConfig[],
+		dirs: { projectDir: string; agentDir: string },
+	): Promise<void> {
+		const [projectDoc, userDoc] = await Promise.all([
+			loadWatchdogConfigFile(await resolveAdvisorConfigEditPath("project", dirs)),
+			loadWatchdogConfigFile(await resolveAdvisorConfigEditPath("user", dirs)),
+		]);
+		const facts = new Map<string, { advisor: AdvisorConfig; scope: AdvisorConfigScope; personaPrompt?: string }>();
+		for (const advisor of advisors) {
+			const role = advisorChildRole(advisor);
+			if (!role) continue;
+			const projectEntry = projectDoc.advisors.find(entry => advisorReferencesRole(entry, role));
+			const defining = projectEntry ?? userDoc.advisors.find(entry => advisorReferencesRole(entry, role));
+			const raw = defining?.instructions?.trim();
+			facts.set(role, {
+				advisor,
+				scope: projectEntry ? "project" : "user",
+				...(raw?.startsWith("@personas/") ? { personaPrompt: raw.slice("@personas/".length) } : {}),
+			});
+		}
+		this.#advisorChildFacts = facts;
+	}
+
+	/** Info-panel facts for an advisor child row; other parents have none. */
+	#advisorChildInfo(
+		role: string,
+		parent: string,
+	): { description?: string; details: [string, string][]; editable?: boolean } | undefined {
+		if (parent !== "advisor") return undefined;
+		const facts = this.#advisorChildFacts.get(role);
+		if (!facts) return undefined;
+		const { advisor, scope, personaPrompt } = facts;
+		const description = personaPrompt
+			? [...this.#personaCatalog.values()].find(entry => entry.prompt === personaPrompt)?.description
+			: undefined;
+		const reviewInterval = advisor.reviewInterval ?? 1;
+		const tools =
+			advisor.tools === undefined
+				? "read, grep, glob (default)"
+				: advisor.tools.length === 0
+					? "none"
+					: advisor.tools.join(", ");
+		const firstLine = advisor.instructions
+			?.split("\n")
+			.map(line => line.trim())
+			.find(line => line.length > 0);
+		return {
+			...(description ? { description } : {}),
+			editable: true,
+			details: [
+				["Model", advisor.model ?? "(default)"],
+				["Tools", tools],
+				[
+					"Review",
+					`${advisor.reviewMode ?? "turn"} · every ${reviewInterval} eligible update${reviewInterval === 1 ? "" : "s"}`,
+				],
+				["Scope", scope],
+				["Instructions", firstLine ?? "(none)"],
+			],
+		};
 	}
 
 	/** Load the persona catalog for the open hub; a missing/invalid file warns once and offers no templates. */
@@ -1282,16 +1368,6 @@ export class SelectorController {
 					await this.ctx.session.refreshScopedModels();
 					return this.ctx.session.scopedModels;
 				},
-				onCycleOrderChange: order => {
-					try {
-						cfgCycleOrder.set(this.ctx.settings, order);
-						this.ctx.showStatus(
-							order.length > 0 ? `Quick-switch cycle: ${order.join(" → ")}` : "Quick-switch cycle cleared",
-						);
-					} catch (error) {
-						this.ctx.showError(error instanceof Error ? error.message : String(error));
-					}
-				},
 				onCompactionPointChange: (model, input, confirmed) => {
 					try {
 						const update = setModelCompactionPoint(this.ctx.settings, model, input, {
@@ -1335,6 +1411,13 @@ export class SelectorController {
 								...(entry.description ? { description: entry.description } : {}),
 							}))
 						: [],
+				getChildRoleInfo: (role, parent) => this.#advisorChildInfo(role, parent),
+				onEditChildRole: (role, parent) => {
+					if (parent !== "advisor") return;
+					const scope = this.#advisorChildFacts.get(role)?.scope;
+					done();
+					this.showAdvisorConfigure({ scope, childRole: role });
+				},
 				onAddChildRole: (parent, templateId) => {
 					const fail = (error: unknown): never => {
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1381,6 +1464,12 @@ export class SelectorController {
 					: undefined,
 			},
 		);
+		void discoverAdvisorConfigs(cwd, agentDir)
+			.then(({ advisors }) => this.#setAdvisorChildFacts(advisors, advisorDirs))
+			.then(() => {
+				if (!closed) hub.refreshAfterExternalMutation();
+			})
+			.catch(error => logger.warn("Advisor child facts for model hub failed", { error: String(error) }));
 		this.#loadPersonasForHub(hub);
 		const menu = this.#claimMenu("model-hub");
 		this.#mountMenu(menu, hub, () => this.#showFullscreenMenu(hub));

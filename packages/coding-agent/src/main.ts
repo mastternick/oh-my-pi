@@ -431,7 +431,7 @@ export function buildModelScopeNotification(
 			return `${scopedModel.model.id}${thinkingStr}`;
 		})
 		.join(", ");
-	return { kind: "info", message: `Model scope: ${modelList} (${formatKeyHint("ctrl+p")} to cycle)` };
+	return { kind: "info", message: `Model scope: ${modelList} (initial session scope)` };
 }
 export async function submitInteractiveInput(
 	mode: Pick<
@@ -1108,9 +1108,8 @@ export async function resolveScopedModels(
 }
 
 /**
- * Map resolver scope entries to the session's Ctrl+P cycle shape, filling in the
- * configured default thinking level for entries without an explicit `:level`
- * suffix. `auto` is session-level only, so it is coerced to a concrete default here.
+ * Map resolver scope entries to the session's initial/temporary model-scope shape, filling in the
+ * configured default thinking level for entries without an explicit `:level` suffix. `auto` is session-level only, so it is coerced to a concrete default here.
  */
 export function toSessionScopedModels(
 	scopedModels: readonly ScopedModel[],
@@ -1152,7 +1151,7 @@ export interface ScopedModelSink {
  * the frozen scoped `/models` list even though it is in `enabledModels`, invokable
  * via `--model`, and listed by `omp models find`. Once the initial refresh settles,
  * re-resolve the scope and, when the set changed, push the fuller list into the
- * session so the scoped picker and Ctrl+P cycle include it. A scope that resolved
+ * session so the scoped picker includes it. A scope that resolved
  * to zero models may become active here when the startup discovery pass returned
  * no models but the background pass succeeded. Fire-and-forget — never blocks the
  * prompt on background discovery latency. Issue #9220.
@@ -1173,7 +1172,7 @@ export async function rebuildScopedModelsAfterDiscovery(
  * or `undefined` when the session keeps its current one. Extension providers
  * register inside `createSession`, after the startup snapshot, so the CLI calls
  * this right after the session is built: their models then join the scoped
- * `/models` list and Ctrl+P cycle before the first frame instead of after the
+ * `/models` list before the first frame instead of after the
  * background catalog refresh. Issue #6694.
  */
 export async function rebuildScopedModels(
@@ -1202,7 +1201,7 @@ export async function rebuildScopedModels(
 const cfgScopedModelInputs = combine({ enabledModels: cfgEnabledModels, disabledProviders: cfgDisabledProviders });
 
 /**
- * Keep the Ctrl+P / scoped `/models` list in step with live settings: an
+ * Keep the scoped `/models` list in step with live settings: an
  * `enabledModels` edit re-resolves a settings-derived scope (an explicit
  * `--models` scope stays pinned), and a `disabledProviders` edit re-resolves
  * after the catalog rebuild so re-enabled providers rejoin (disabled ones are
@@ -1739,7 +1738,7 @@ export async function buildSessionOptions(
 		options.thinkingLevel = scopedModels[0].thinkingLevel;
 	}
 
-	// Scoped models for Ctrl+P cycling — fill in default thinking levels when not explicit.
+	// Initial/temporary model scope — fill in default thinking levels when not explicit.
 	if (scopedModels.length > 0) {
 		options.scopedModels = toSessionScopedModels(scopedModels, activeSettings);
 	}
@@ -2723,9 +2722,8 @@ export async function runRootCommand(
 
 			const configuredScope = parsedArgs.models ?? cfgEnabledModels.get(settingsInstance);
 			// Extension providers registered inside createSession, after the scope was
-			// snapshotted. Pick their models up now so the startup scope notice, the
-			// scoped /models list and the Ctrl+P cycle include them from the first frame
-			// instead of after the background catalog refresh (issue #6694).
+			// snapshotted. Pick their models up now so the startup scope notice and the
+			// scoped /models list include them from the first frame
 			if (configuredScope.length > 0) {
 				const rebuilt = await logger.time(
 					"rebuildScopedModels",
@@ -2740,7 +2738,7 @@ export async function runRootCommand(
 			// Runtime provider discovery (opencode-go, models.yml `discovery:`, proxies)
 			// populates the registry AFTER the scope was snapshotted at startup; re-resolve
 			// once it settles so newly-discovered configured models join the scoped
-			// /models list and Ctrl+P cycle, including scopes that initially resolved
+			// /models list, including scopes that initially resolved
 			// empty (issue #9220). Fire-and-forget: the prompt must never block on the
 			// background pass.
 			// Interactive-only work that must not delay the first session-bound frame:

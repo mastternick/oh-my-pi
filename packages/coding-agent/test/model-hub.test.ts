@@ -17,12 +17,12 @@ import {
 	type ModelHubOptions,
 	resetProviderAutoRefreshGuard,
 } from "@oh-my-pi/pi-tui/overlays/model-hub";
-import { getThemeByName, setThemeInstance, theme } from "@oh-my-pi/pi-tui/theme";
+import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
 import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
 import type { TUI } from "@oh-my-pi/pi-tui";
 import type { ModelBrowserRoleAgentUsage } from "@oh-my-pi/pi-tui/overlays/model-browser";
 
-import { cfgCycleOrder, cfgModelPresets } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { cfgModelPresets } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { cfgCompactionModels } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 
@@ -157,7 +157,6 @@ function createHub(options: {
 			onAssign: options.callbacks?.onAssign ?? onAssign,
 			onUnassign: options.callbacks?.onUnassign ?? onUnassign,
 			onLoginRequest: options.callbacks?.onLoginRequest ?? onLoginRequest,
-			onCycleOrderChange: options.callbacks?.onCycleOrderChange,
 			onSavePreset: options.callbacks?.onSavePreset,
 			onSwitchPreset: options.callbacks?.onSwitchPreset,
 			onFallbackChainChange: options.callbacks?.onFallbackChainChange ?? onFallbackChainChange,
@@ -308,7 +307,6 @@ describe("ModelHub", () => {
 			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 			if (!model) throw new Error("Expected bundled model anthropic/claude-sonnet-4-5");
 			const settings = Settings.isolated({
-				cycleOrder: ["smol", "custom-fast", "default"],
 				modelRoles: {
 					default: `${model.provider}/${model.id}`,
 					"custom-fast": `${model.provider}/${model.id}:low`,
@@ -681,66 +679,7 @@ describe("ModelHub", () => {
 		});
 	});
 
-	describe("quick-switch cycle and custom roles", () => {
-		test("c toggles cycle membership, shift+↑ reorders, and the preview tracks the order", () => {
-			const model = makeModel("test", "cycle-model");
-			const settings = Settings.isolated({});
-			const changes: string[][] = [];
-			const { hub } = createHub({
-				models: [model],
-				scoped: true,
-				settings,
-				callbacks: {
-					onCycleOrderChange: order => {
-						changes.push([...order]);
-						cfgCycleOrder.set(settings, order);
-					},
-				},
-			});
-			installTestTheme();
-
-			hub.handleInput(UP); // All models → Roles (since Recent is removed)
-			hub.handleInput("\n"); // dive into rows; cursor on DEFAULT
-
-			// Default cycle is [smol, default, slow]: c removes default…
-			hub.handleInput("c");
-			expect(changes[0]).toEqual(["smol", "slow"]);
-			// …c again re-appends it at the end…
-			hub.handleInput("c");
-			expect(changes[1]).toEqual(["smol", "slow", "default"]);
-			// …and shift+↑ moves it one slot earlier.
-			hub.handleInput(SHIFT_UP);
-			expect(changes[2]).toEqual(["smol", "default", "slow"]);
-
-			// The preview line renders the resulting ctrl+p track in order.
-			const preview = hub
-				.render(220)
-				.map(line => stripVTControlCharacters(line))
-				.find(line => line.includes("cycle:"));
-			expect(preview).toBeDefined();
-			const previewText = preview ?? "";
-			expect(previewText.indexOf("smol")).toBeGreaterThan(-1);
-			expect(previewText.indexOf("smol")).toBeLessThan(previewText.indexOf("default"));
-			expect(previewText.indexOf("default")).toBeLessThan(previewText.indexOf("slow"));
-		});
-
-		test("separates the quick-cycle icon from its ordinal", () => {
-			const model = makeModel("test", "cycle-model");
-			const settings = Settings.isolated({
-				cycleOrder: ["default"],
-				modelRoles: { default: `${model.provider}/${model.id}` },
-			});
-			const { hub } = createHub({ models: [model], scoped: true, settings });
-
-			hub.handleInput(UP); // All models → Roles.
-			const defaultRow = hub
-				.render(220)
-				.map(line => stripVTControlCharacters(line))
-				.find(line => line.includes("DEFAULT"));
-
-			expect(defaultRow).toContain(`${theme.icon.loop} 1`);
-		});
-
+	describe("custom roles", () => {
 		test("the + New role row names a custom role and jumps into assigning it", () => {
 			const model = makeModel("test", "reviewer-model");
 			const { hub, onAssign } = createHub({ models: [model], scoped: true });
@@ -1312,23 +1251,26 @@ describe("ModelHub", () => {
 			hub.handleInput("\n"); // dive into the rows
 		}
 
-		test("shows '(itself)' under a role and the mapped compactor under a fallback", () => {
+		test("shows the mapped compactor under a fallback and no (itself) row for a self-compacting role", () => {
 			const a = makeModel("test", "model-a");
 			const b = makeModel("test", "model-b");
 			const settings = Settings.isolated({
 				modelRoles: { default: "test/model-a" },
 				"retry.fallbackChains": { default: ["test/model-b"] },
-				"compaction.models": { "test/model-b": "test/model-a" },
+				"compaction.models": { "test/model-b": "test/model-a", "test/model-a": "test/model-a" },
 			});
 			const { hub } = createHub({ models: [a, b], scoped: true, settings });
 
 			enterRolesView(hub);
 			const rendered = normalize(hub.render(220));
-			expect(rendered).toContain("↳ compaction: (itself)");
-			expect(rendered).toContain("↳ compaction: test/model-a");
+			expect(rendered).not.toContain("(itself)");
+			expect(rendered.split("↳ compaction: test/model-a").length - 1).toBe(1);
+			expect(rendered.indexOf("fallback: test/model-b")).toBeLessThan(
+				rendered.indexOf("↳ compaction: test/model-a"),
+			);
 		});
 
-		test("m on a fallback row opens the compactor picker and Enter writes its mapping", () => {
+		test("c on a fallback row opens the compactor picker and Enter writes its mapping", () => {
 			const a = makeModel("test", "model-a");
 			const b = makeModel("test", "model-b");
 			const settings = Settings.isolated({
@@ -1342,7 +1284,7 @@ describe("ModelHub", () => {
 
 			enterRolesView(hub);
 			hub.handleInput(DOWN); // role row → its fallback row (test/model-b)
-			hub.handleInput("m");
+			hub.handleInput("c");
 			expect(normalize(hub.render(220))).toContain("Compaction model for test/model-b");
 
 			// focus already starts on the first model (model-a)
@@ -1353,10 +1295,25 @@ describe("ModelHub", () => {
 			expect(normalize(hub.render(220))).toContain("↳ compaction: test/model-a");
 		});
 
-		test("x on a compaction row clears the mapping so the model compacts itself", () => {
+		test("m is inert on a fallback row", () => {
+			const a = makeModel("test", "model-a");
+			const b = makeModel("test", "model-b");
+			const settings = Settings.isolated({
+				"retry.fallbackChains": { default: ["test/model-b"] },
+			});
+			const { hub, onCompactionModelChange } = createHub({ models: [a, b], scoped: true, settings });
+
+			enterRolesView(hub);
+			hub.handleInput(DOWN);
+			hub.handleInput("m");
+			expect(normalize(hub.render(220))).not.toContain("Compaction model for");
+			expect(onCompactionModelChange).not.toHaveBeenCalled();
+		});
+
+		test("x on a compaction row clears the mapping and the row disappears", () => {
 			const a = makeModel("test", "model-a");
 			const settings = Settings.isolated({ modelRoles: { default: "test/model-a" } });
-			cfgCompactionModels.set(settings, { "test/model-a": "test/model-a" });
+			cfgCompactionModels.set(settings, { "test/model-a": "test/model-b" });
 			const { hub, onCompactionModelChange } = createHub({ models: [a], scoped: true, settings });
 
 			enterRolesView(hub);
@@ -1365,7 +1322,7 @@ describe("ModelHub", () => {
 
 			expect(onCompactionModelChange).toHaveBeenCalledWith("test/model-a", undefined);
 			expect(cfgCompactionModels.get(settings)).toEqual({});
-			expect(normalize(hub.render(220))).toContain("↳ compaction: (itself)");
+			expect(normalize(hub.render(220))).not.toContain("↳ compaction:");
 		});
 
 		test("a model used by several rows shows a compaction row under each, all backed by one mapping", () => {
@@ -1388,7 +1345,7 @@ describe("ModelHub", () => {
 			expect(onCompactionModelChange).toHaveBeenCalledWith("test/model-a", undefined);
 			expect(cfgCompactionModels.get(settings)).toEqual({});
 			expect(normalize(hub.render(220))).not.toContain("↳ compaction: test/model-b");
-			expect(normalize(hub.render(220)).split("↳ compaction: (itself)").length - 1).toBe(3);
+			expect(normalize(hub.render(220))).not.toContain("↳ compaction:");
 		});
 	});
 
@@ -1409,8 +1366,8 @@ describe("ModelHub", () => {
 
 			enterRolesView(hub);
 			const rendered = normalize(hub.render(220));
-			expect(rendered).toContain("↳ test/model-a");
-			expect(rendered).toContain("↳ test/model-b");
+			expect(rendered).toContain("↳ fallback: test/model-a");
+			expect(rendered).toContain("↳ fallback: test/model-b");
 		});
 
 		test("f on a role opens fallback assignment and Enter appends the picked model", () => {
@@ -1425,7 +1382,7 @@ describe("ModelHub", () => {
 			hub.handleInput("\n"); // focus already on the model rows: pick the only model
 			expect(onFallbackChainChange).toHaveBeenCalledWith("default", ["test/model-a"]);
 			expect(onAssign).not.toHaveBeenCalled(); // no role assignment, no thinking strip
-			expect(normalize(hub.render(220))).toContain("↳ test/model-a");
+			expect(normalize(hub.render(220))).toContain("↳ fallback: test/model-a");
 		});
 
 		test("role fallback candidates honor the role's accepted model kinds", () => {
@@ -1506,7 +1463,6 @@ describe("ModelHub", () => {
 
 			enterRolesView(hub);
 			hub.handleInput(DOWN); // first chain entry (model-a)
-			hub.handleInput(DOWN); // model-a's compaction sub-row
 			hub.handleInput(DOWN); // second chain entry (model-b)
 			hub.handleInput(F1);
 			expect(onFallbackChainChange).toHaveBeenLastCalledWith("default", [
@@ -1730,9 +1686,7 @@ describe("ModelHub", () => {
 			expect(onAssign).not.toHaveBeenCalled();
 
 			// Raw chain editing still reorders the out-of-scope entry's neighbours.
-			hub.handleInput(DOWN); // smol's compaction sub-row
 			hub.handleInput(DOWN); // model-outside
-			hub.handleInput(DOWN); // model-outside's compaction sub-row
 			hub.handleInput(DOWN); // model-b
 			hub.handleInput(SHIFT_UP);
 			expect(onFallbackChainChange).toHaveBeenCalledWith("smol", ["test/model-b", "test/model-outside"]);
@@ -1765,10 +1719,8 @@ describe("ModelHub", () => {
 
 			enterRolesView(hub);
 			hub.handleInput(F1); // primary: nothing above it
-			hub.handleInput(DOWN); // role row → primary's compaction sub-row
-			hub.handleInput(DOWN); // model-b
+			hub.handleInput(DOWN); // model-b, the first fallback
 			hub.handleInput(SHIFT_UP); // plain neighbour move: nothing above model-b
-			hub.handleInput(DOWN); // model-b's compaction sub-row
 			hub.handleInput(DOWN); // model-c, the last entry
 			hub.handleInput(F2); // nothing below it
 			expect(onAssign).not.toHaveBeenCalled();
@@ -1838,7 +1790,7 @@ describe("ModelHub", () => {
 			expect(onFallbackChainChange).toHaveBeenLastCalledWith("test/model-a", ["test/model-b"]);
 			const rendered = normalize(hub.render(220));
 			expect(rendered).toContain("test/model-a");
-			expect(rendered).toContain("↳ test/model-b");
+			expect(rendered).toContain("↳ fallback: test/model-b");
 		});
 
 		test("provider chip keys the chain by provider/*", () => {
@@ -1891,16 +1843,16 @@ describe("ModelHub", () => {
 			enterRolesView(hub);
 			const rendered = normalize(hub.render(220));
 			expect(rendered).toContain("test/*");
-			expect(rendered).toContain("↳ test/model-a");
+			expect(rendered).toContain("↳ fallback: test/model-a");
 			expect(rendered).toContain("+ New fallback…");
 			expect(rendered).toMatch(/─{10,}/); // the roles/fallbacks divider
 
 			hub.handleInput(UP); // + New fallback…
-			hub.handleInput(UP); // ↳ test/model-a
+			hub.handleInput(UP); // fallback row test/model-a
 			hub.handleInput(UP); // test/* header (separator is skipped)
 			hub.handleInput("x");
 			expect(onFallbackChainChange).toHaveBeenLastCalledWith("test/*", []);
-			expect(normalize(hub.render(220))).not.toContain("↳ test/model-a");
+			expect(normalize(hub.render(220))).not.toContain("↳ fallback: test/model-a");
 		});
 
 		test("t on a fallback entry sets an explicit effort suffix", () => {
@@ -1923,7 +1875,7 @@ describe("ModelHub", () => {
 			hub.handleInput("\x1b[C"); // inherit → off
 			hub.handleInput("\n");
 			expect(onFallbackChainChange).toHaveBeenLastCalledWith("default", [`${selector}:off`]);
-			expect(normalize(hub.render(220))).toContain(`↳ ${selector}:off`);
+			expect(normalize(hub.render(220))).toContain(`↳ fallback: ${selector}:off`);
 		});
 
 		test("t on a suffixed fallback entry clears back to inherit", () => {
@@ -1935,7 +1887,7 @@ describe("ModelHub", () => {
 
 			enterRolesView(hub);
 			hub.handleInput(DOWN); // default → its fallback entry
-			expect(normalize(hub.render(220))).toContain(`↳ ${selector}:off`);
+			expect(normalize(hub.render(220))).toContain(`↳ fallback: ${selector}:off`);
 
 			hub.handleInput("t");
 			hub.handleInput(LEFT); // off → inherit
@@ -1952,13 +1904,13 @@ describe("ModelHub", () => {
 
 			enterRolesView(hub);
 			hub.handleInput(DOWN); // default → its fallback entry
-			expect(normalize(hub.render(220))).toContain(`↳ ${routed}`);
+			expect(normalize(hub.render(220))).toContain(`↳ fallback: ${routed}`);
 
 			hub.handleInput("t");
 			hub.handleInput("\x1b[C"); // inherit → off
 			hub.handleInput("\n");
 			expect(onFallbackChainChange).toHaveBeenLastCalledWith("default", [`${routed}:off`]);
-			expect(normalize(hub.render(220))).toContain(`↳ ${routed}:off`);
+			expect(normalize(hub.render(220))).toContain(`↳ fallback: ${routed}:off`);
 		});
 
 		test("t on a routed+suffixed entry clears back to the bare route", () => {
@@ -1983,7 +1935,7 @@ describe("ModelHub", () => {
 
 			enterRolesView(hub);
 			hub.handleInput(DOWN); // default → its wildcard entry
-			expect(normalize(hub.render(220))).toContain("↳ test/*");
+			expect(normalize(hub.render(220))).toContain("↳ fallback: test/*");
 			expect(footerLine(hub.render(220))).not.toContain("t thinking");
 
 			hub.handleInput("t"); // inert: no strip, no chain write
@@ -1999,7 +1951,7 @@ describe("ModelHub", () => {
 
 			enterRolesView(hub);
 			hub.handleInput(DOWN); // default → its fallback entry
-			expect(normalize(hub.render(220))).toContain(`↳ ${selector}`);
+			expect(normalize(hub.render(220))).toContain(`↳ fallback: ${selector}`);
 
 			hub.handleInput("t");
 			hub.handleInput("\x1b[C"); // inherit → off
@@ -2038,7 +1990,7 @@ describe("ModelHub", () => {
 
 			enterRolesView(hub);
 			hub.handleInput(DOWN); // default → its fallback entry
-			expect(normalize(hub.render(220))).toContain("↳ OpenAI/GPT-5.5");
+			expect(normalize(hub.render(220))).toContain("↳ fallback: OpenAI/GPT-5.5");
 			expect(footerLine(hub.render(220))).toContain("t thinking");
 
 			hub.handleInput("t");

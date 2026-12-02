@@ -5,6 +5,7 @@ import { type Api, Effort, type Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -49,11 +50,16 @@ describe("AgentSession model switch auth pre-flight", () => {
 		return model;
 	}
 
-	function makeSession(initialModel: Model<Api>, roles?: Record<string, string>): AgentSession {
+	function makeSession(
+		initialModel: Model<Api>,
+		roles?: Record<string, string>,
+		fallbackChains?: Record<string, string[]>,
+	): AgentSession {
 		const settings = Settings.isolated();
 		if (roles) {
 			for (const role in roles) settings.setModelRole(role, roles[role]);
 		}
+		if (fallbackChains) cfgRetryFallbackChains.override(settings, fallbackChains);
 		const agent = new Agent({
 			initialState: {
 				model: initialModel,
@@ -91,18 +97,20 @@ describe("AgentSession model switch auth pre-flight", () => {
 	it("cycles role models without invoking the resolver", async () => {
 		const from = modelOrThrow("claude-sonnet-4-5");
 		const slow = modelOrThrow("claude-sonnet-4-6");
-		const s = makeSession(from, {
-			default: `${from.provider}/${from.id}`,
-			slow: `${slow.provider}/${slow.id}`,
-		});
+		const s = makeSession(
+			from,
+			{ default: `${from.provider}/${from.id}`, slow: `${slow.provider}/${slow.id}` },
+			{ default: [`${from.provider}/${from.id}`, `${slow.provider}/${slow.id}`] },
+		);
 
 		const getApiKeySpy = spyOn(registry, "getApiKey");
 		spies.push(getApiKeySpy);
 
-		const result = await s.cycleRoleModels(["default", "slow"]);
+		const result = await s.cycleRoleChain("forward");
 
-		expect(result?.role).toBe("slow");
-		expect(result?.model.id).toBe(slow.id);
+		expect(result?.role).toBe("default");
+		expect(result?.models.map(entry => entry.model.id)).toEqual([from.id, slow.id]);
+		expect(result?.currentIndex).toBe(1);
 		expect(s.model?.id).toBe(slow.id);
 		expect(getApiKeySpy).not.toHaveBeenCalled();
 	});

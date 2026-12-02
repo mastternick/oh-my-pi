@@ -274,9 +274,9 @@ export function buildStaticInlineHint(hint: string): (argumentText: string) => s
 /**
  * Build getArgumentCompletions for `/switch <model>`, ordered like the alt+p
  * picker for the same query: a leading `@` lists configured role aliases
- * (ctrl+p cycle roles first, in cycle order); anything else lists the
- * session's cycle scope (or every authenticated model) as `provider/id`,
- * fuzzy-ranked with the picker's role/MRU/provider affinity. Any `:level`
+ * in configured role order; anything else lists the session's model scope
+ * (or every authenticated model) as `provider/id`, fuzzy-ranked with the
+ * picker's role/MRU/provider affinity. Any `:level`
  * suffix already typed is kept out of the match and re-appended. Returning
  * role matches also keeps `@smol` from falling through to `@`-file mention
  * completion.

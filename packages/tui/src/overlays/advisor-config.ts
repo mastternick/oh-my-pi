@@ -425,6 +425,8 @@ export class AdvisorConfigOverlayComponent implements Component {
 		scope: AdvisorConfigScope,
 		doc: WatchdogConfigDoc,
 		callbacks: AdvisorConfigCallbacks,
+		/** Open this advisor's instructions editor directly (used by hub `e` on an advisor child row). */
+		initialAdvisorIndex?: number,
 	) {
 		this.#tui = tui;
 		this.#deps = deps;
@@ -436,6 +438,9 @@ export class AdvisorConfigOverlayComponent implements Component {
 		this.#doc = doc;
 		this.#ensureRosterVisible();
 		this.#showList();
+		if (initialAdvisorIndex !== undefined && this.#doc.advisors[initialAdvisorIndex]) {
+			this.#showInstructionsEditor(initialAdvisorIndex);
+		}
 		// Prefetch usage reports for quota display; non-fatal if unavailable.
 		if (callbacks.getUsageReports) {
 			void callbacks

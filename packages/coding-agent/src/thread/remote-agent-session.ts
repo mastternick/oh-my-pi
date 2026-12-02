@@ -595,11 +595,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		);
 	}
 
-	cycleRoleModels(
-		roleOrder: readonly string[],
-		direction?: "forward" | "backward",
-	): Promise<RoleModelCycleResult | undefined> {
-		return this.#command("cycleRoleModels", roleOrder, direction);
+	cycleRoleChain(direction?: "forward" | "backward"): Promise<RoleModelCycleResult | undefined> {
+		return this.#command("cycleRoleChain", direction);
 	}
 
 	applyRoleModel(entry: ResolvedRoleModel): Promise<void> {

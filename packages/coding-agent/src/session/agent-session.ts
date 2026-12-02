@@ -8581,12 +8581,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.sessionManager.getSessionName();
 	}
 
-	/** Scoped models for cycling (from --models flag) */
+	/** Session model scope for initial/temporary selection. */
 	get scopedModels(): ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }> {
 		return this.#models.scopedModels;
 	}
 
-	/** Replace the Ctrl+P/`/models` cycle scope (post-discovery rebuild; see {@link ModelControls.setScopedModels}). */
+	/** Replace the session's scoped `/models` list (post-discovery rebuild; see {@link ModelControls.setScopedModels}). */
 	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>): void {
 		this.#models.setScopedModels(scopedModels);
 	}
@@ -13294,12 +13294,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.applyRoleModel(entry);
 	}
 
-	/** Cycles the configured role models in the supplied order. */
-	cycleRoleModels(
-		roleOrder: readonly string[],
-		direction: "forward" | "backward" = "forward",
-	): Promise<RoleModelCycleResult | undefined> {
-		return this.#models.cycleRoleModels(roleOrder, direction);
+	/** Steps the active model along its role's chain (primary, then fallbacks), session-only. */
+	cycleRoleChain(direction: "forward" | "backward" = "forward"): Promise<RoleModelCycleResult | undefined> {
+		return this.#models.cycleRoleChain(direction);
 	}
 
 	/** Lists available models after applying the configured enabled-model filter. */

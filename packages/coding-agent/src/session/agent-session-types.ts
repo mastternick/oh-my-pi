@@ -214,7 +214,7 @@ export interface AgentSessionConfig {
 	autoApprove?: boolean;
 	/** User-authorized model agents inherited from the parent session for nested delegation. */
 	inheritedSessionAgents?: readonly AgentDefinition[];
-	/** Models to cycle through with Ctrl+P (from --models flag). */
+	/** Models scoped for initial/temporary session selection; not the Ctrl+P role-chain source. */
 	scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	/** Initial session thinking selector. */
 	thinkingLevel?: ConfiguredThinkingLevel;
@@ -564,11 +564,10 @@ export interface ModelCycleResult {
 	isScoped: boolean;
 }
 
-/** Result from cycleRoleModels(). */
-export interface RoleModelCycleResult {
-	model: Model;
-	thinkingLevel: ThinkingLevel | undefined;
+/** Result from cycleRoleChain(): the walked role chain and the active index after the step. */
+export interface RoleModelCycleResult extends RoleModelCycle {
 	role: string;
+	thinkingLevel: ThinkingLevel | undefined;
 }
 
 import type { ResolvedRoleModel } from "@oh-my-pi/pi-tui/overlays/model-picker";

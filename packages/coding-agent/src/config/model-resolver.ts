@@ -1892,7 +1892,7 @@ export async function resolveModelScope(
 			explicitThinkingLevel: explicit,
 		});
 	};
-	// The scope is chat-only (it feeds Ctrl+P cycling and the initial model). A
+	// The scope is chat-only (it feeds initial model selection and the temporary model picker). A
 	// pattern naming an available non-chat runner (judge, search, image, …) is
 	// not a typo: the model hub and role resolution use runners outside the scope.
 	let runnerModels: Model<Api>[] | undefined;
@@ -1965,7 +1965,7 @@ export async function resolveModelScope(
 			continue;
 		}
 
-		// Scoped models (Ctrl+P cycling) carry concrete per-model overrides;
+		// Scoped models carry concrete per-model overrides for initial/temporary selection;
 		// `auto` lives on the session, so drop the sentinel here.
 		if (thinkingLevel === AUTO_THINKING) {
 			addScopedModel(model, undefined, false);

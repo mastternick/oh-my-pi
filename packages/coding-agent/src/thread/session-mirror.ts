@@ -257,10 +257,7 @@ export type SessionHostProtocol = {
 		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: { ephemeral?: boolean }],
 		void
 	>;
-	cycleRoleModels: RpcMethod<
-		[roleOrder: readonly string[], direction?: "forward" | "backward"],
-		RoleModelCycleResult | undefined
-	>;
+	cycleRoleChain: RpcMethod<[direction?: "forward" | "backward"], RoleModelCycleResult | undefined>;
 	applyRoleModel: RpcMethod<[entry: ResolvedRoleModel], void>;
 	fetchUsageReports: RpcMethod<[signal?: AbortSignal], UsageReport[] | null>;
 	runEphemeralTurn: RpcMethod<[args: EphemeralTurnOptions], EphemeralTurnResult>;

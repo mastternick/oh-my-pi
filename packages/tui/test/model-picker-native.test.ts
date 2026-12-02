@@ -66,7 +66,6 @@ function source(roles: Record<string, string>, mru: string[]): ModelHubSource {
 		fallbackChains: { default: ["openai/gpt-5.6"] },
 		compactionModels: {},
 		modelRoleStorage: "global",
-		cycleOrder: [],
 		getProjectModelRole: () => undefined,
 		getGlobalModelRole: role => roles[role],
 		getModelRoleSource: () => "global",
@@ -292,7 +291,7 @@ test("pointer events drive the hub through the same paths as its keys", () => {
 	act("scope", "roles");
 	p = props(hub.describe(withPicker));
 	expect(p.items?.find(entry => entry.id === "fallback:default:0")).toMatchObject({
-		label: "openai/gpt-5.6",
+		label: "fallback: openai/gpt-5.6",
 		depth: 1,
 	});
 	expect(p.items?.find(entry => entry.id === "role:default")?.facts).toEqual({ model: "demo/demo", thinking: "off" });

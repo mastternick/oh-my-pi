@@ -223,6 +223,16 @@ export function advisorReferencesRole(advisor: AdvisorConfig, roleId: string): b
 	return primary !== undefined && roleReferencedBySelector(primary.trim()) === roleId;
 }
 
+/**
+ * The child role a persona-style advisor draws its model from (`@advisor-coach, @advisor` →
+ * `advisor-coach`). The shared `advisor` role is not a child, so it yields undefined.
+ */
+export function advisorChildRole(advisor: AdvisorConfig): string | undefined {
+	const [primary] = (advisor.model ?? "").split(",");
+	const role = primary === undefined ? undefined : roleReferencedBySelector(primary.trim());
+	return role && role !== "advisor" ? role : undefined;
+}
+
 export type RemoveAdvisorResult =
 	| { kind: "removed"; doc: WatchdogConfigDoc; advisor: AdvisorConfig }
 	| { kind: "last-advisor" }

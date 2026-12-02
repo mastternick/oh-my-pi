@@ -57,6 +57,10 @@ interface Setup {
 	unresolvedRoles?: string[];
 	/** Roles set only in the merged view: a project `modelPresetDefault` masks them from the global layer. */
 	maskedRoles?: Record<string, string>;
+	/** Compactor per model selector; a model absent here compacts itself and shows no compaction sub-row. */
+	compactionModels?: Record<string, string>;
+	/** Whether `onEditChildRole` is wired; the host's child info gives no `editable` for mcp children. */
+	childEdit?: boolean;
 }
 
 function createSource(setup: Setup): ModelHubSource {
@@ -66,9 +70,8 @@ function createSource(setup: Setup): ModelHubSource {
 		revision: 0,
 		disabledProviders: [],
 		fallbackChains: {},
-		compactionModels: {},
+		compactionModels: setup.compactionModels ?? {},
 		modelRoleStorage: "global",
-		cycleOrder: [],
 		getProjectModelRole: () => undefined,
 		getGlobalModelRole: role => setup.roles[role],
 		getModelRoleSource: () => "default",
@@ -112,6 +115,7 @@ interface HubHarness {
 	describe(): TspPickerProps;
 	assigned: string[];
 	compactionCalls: string[];
+	childEdits: string[];
 	key(data: string): void;
 	/** Pick a browser model by its selector: a select (highlight) then an activate (commit). */
 	pick(selector: string): void;
@@ -119,6 +123,7 @@ interface HubHarness {
 
 function createHub(setup: Setup): HubHarness {
 	const assigned: string[] = [];
+	const childEdits: string[] = [];
 	const compactionCalls: string[] = [];
 	const callbacks: ModelHubCallbacks = {
 		onAssign: (_m, role, _t, selector) => {
@@ -134,6 +139,14 @@ function createHub(setup: Setup): HubHarness {
 			compactionCalls.push("point");
 			return undefined;
 		},
+		...(setup.childEdit
+			? {
+					getChildRoleInfo: role => ({ description: `Facts for ${role}`, details: [["Parent:", "mcp"]] }),
+					onEditChildRole: (role, parent) => {
+						childEdits.push(`${role}:${parent}`);
+					},
+				}
+			: {}),
 	};
 	const scoped: ScopedModelItem[] = [{ model: parentModel }, { model: otherModel }];
 	const hub = new ModelHubComponent(tuiStub, createSource(setup), registryStub, scoped, callbacks);
@@ -148,6 +161,7 @@ function createHub(setup: Setup): HubHarness {
 		},
 		assigned,
 		compactionCalls,
+		childEdits,
 		key: (data: string) => hub.handleInput(data),
 		pick: (selector: string) => {
 			hub.handleNativeEvent({ type: "select", key: "", item: selector });
@@ -300,14 +314,14 @@ describe("mcp roles nest under mcp", () => {
 		expect(hub.body()).not.toContain("↳");
 	});
 
-	test("mcp and its children offer no compactor or compaction-limit key, and m and k change nothing", () => {
+	test("mcp and its children offer no compactor or compaction-limit key, and c and k change nothing", () => {
 		const hub = createHub(setup);
 		openRoles(hub.key);
 		for (const needle of ["mcp", "↳ lifeos:"]) {
 			moveCursorTo(hub, needle);
 			expect(footer(hub)).not.toContain("compactor");
 			expect(footer(hub)).not.toContain("compaction limit");
-			hub.key("m");
+			hub.key("c");
 			hub.key("k");
 		}
 		expect(hub.body()).not.toContain("compaction:");
@@ -315,8 +329,12 @@ describe("mcp roles nest under mcp", () => {
 		expect(hub.assigned).toEqual([]);
 	});
 
-	test("positive control: a non-mcp role with a model keeps its compaction sub-row and compactor key", () => {
-		const hub = createHub({ roles: { default: "anthropic/claude-sonnet" }, knownRoleIds: ["default"] });
+	test("positive control: a non-mcp role whose model compacts elsewhere keeps its compaction sub-row and compactor key", () => {
+		const hub = createHub({
+			roles: { default: "anthropic/claude-sonnet" },
+			knownRoleIds: ["default"],
+			compactionModels: { "anthropic/claude-sonnet": "openai/gpt-mini" },
+		});
 		openRoles(hub.key);
 		expect(hub.body()).toContain("compaction:");
 		moveCursorTo(hub, "default");
@@ -364,5 +382,21 @@ describe("mcp roles nest under mcp", () => {
 		moveCursorTo(hub, "↳ lifeos:");
 		expect(footer(hub)).toContain("assign");
 		expect(footer(hub)).not.toContain("use mcp");
+	});
+});
+
+describe("e on mcp children is inert even when onEditChildRole is wired", () => {
+	test("no e hint, no Edit action, and e does not call onEditChildRole", () => {
+		const hub = createHub({
+			roles: { mcp: "anthropic/claude-sonnet", "mcp-lifeos": "@mcp" },
+			knownRoleIds: ["mcp", "mcp-lifeos"],
+			childEdit: true,
+		});
+		openRoles(hub.key);
+		moveCursorTo(hub, "↳ lifeos:");
+		expect(footer(hub)).not.toContain("edit");
+		expect((hub.describe().actions ?? []).map(action => action.label)).not.toContain("Edit");
+		hub.key("e");
+		expect(hub.childEdits).toEqual([]);
 	});
 });

@@ -244,14 +244,20 @@ describe("focused subagent view slash commands", () => {
 	it("cycles the focused agent's thinking level and role model, not the main session's", async () => {
 		const focused = createFocusedContext();
 		const focusedCycleThinking = vi.fn(() => "high");
-		const focusedCycleRoles = vi.fn(async () => ({ role: "slow" }));
+		const chain = (role: string) => ({
+			role,
+			models: [{ model: { provider: "p", id: "a" } }, { model: { provider: "p", id: "b" } }],
+			currentIndex: 1,
+			thinkingLevel: undefined,
+		});
+		const focusedCycleRoles = vi.fn(async () => chain("slow"));
 		const mainCycleThinking = vi.fn(() => "low");
-		const mainCycleRoles = vi.fn(async () => ({ role: "default" }));
+		const mainCycleRoles = vi.fn(async () => chain("default"));
 		Object.assign(focused.raw.viewSession, {
 			cycleThinkingLevel: focusedCycleThinking,
-			cycleRoleModels: focusedCycleRoles,
+			cycleRoleChain: focusedCycleRoles,
 		});
-		Object.assign(focused.raw.session, { cycleThinkingLevel: mainCycleThinking, cycleRoleModels: mainCycleRoles });
+		Object.assign(focused.raw.session, { cycleThinkingLevel: mainCycleThinking, cycleRoleChain: mainCycleRoles });
 		Object.assign(focused.raw, {
 			statusLine: { invalidate: vi.fn() },
 			updateEditorBorderColor: vi.fn(),

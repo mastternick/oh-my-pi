@@ -87,6 +87,7 @@ export class ContextViewer implements Component {
 	/** Dim notes under the legend: snapshot notices, the scaling note when rows are attributed, then Snapcompact diagnostics. */
 	readonly #overviewNotes: readonly string[];
 	readonly #modelLabel: string;
+	readonly #title: string;
 
 	// Navigation.
 	#state: ViewState = "overview";
@@ -145,7 +146,7 @@ export class ContextViewer implements Component {
 
 	constructor(
 		data: ContextViewData,
-		options: { onClose: () => void; requestRender: () => void; getRows: () => number },
+		options: { onClose: () => void; requestRender: () => void; getRows: () => number; title?: string },
 	) {
 		ensureThemeSync();
 		this.#data = data;
@@ -153,6 +154,7 @@ export class ContextViewer implements Component {
 		this.#requestRender = options.requestRender;
 		this.#getRows = options.getRows;
 		const { breakdown } = data;
+		this.#title = safeText(options.title ?? "Context");
 		this.#modelLabel = safeText(breakdown.model?.name ?? breakdown.model?.id ?? "no model");
 		const window = breakdown.contextWindow;
 		const allocation = allocateUsage(data.categories, breakdown.usedTokens);
@@ -214,7 +216,7 @@ export class ContextViewer implements Component {
 					size: "lg",
 					anchor: "center",
 					head: [
-						span("Context", "strong"),
+						span(this.#title, "strong"),
 						span(` · ${category ? safeText(category.label) : this.#modelLabel}`, "muted"),
 					],
 				},
@@ -399,7 +401,7 @@ export class ContextViewer implements Component {
 		const terminalRows = Math.max(1, this.#getRows());
 		const summary = this.#layout();
 		this.#panel.title =
-			this.#state === "overview" ? `Context · ${this.#modelLabel}` : safeText(this.#category!.label);
+			this.#state === "overview" ? `${this.#title} · ${this.#modelLabel}` : safeText(this.#category!.label);
 		this.#header.setHeight(summary.length);
 		this.#header.setLines(summary.map(line => truncateToWidth(theme.fg("dim", line), this.#bodyWidth)));
 		this.#body.setLines(

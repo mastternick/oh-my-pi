@@ -63,7 +63,7 @@ import { buildSessionContextView } from "../../session/context-view";
 import { buildHotkeysMarkdown, HotkeysSheetComponent } from "@oh-my-pi/pi-tui/hotkeys-markdown";
 import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import { buildToolsMarkdown } from "@oh-my-pi/pi-tui/prompt/tools-markdown";
-import type { AsyncJobSnapshotItem } from "../../session/agent-session";
+import { AgentSession, type AsyncJobSnapshotItem } from "../../session/agent-session";
 import { buildJobTree, jobTreeGuide, jobTreeIndent } from "@oh-my-pi/pi-tui/overlays/job-tree";
 import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
 import { type CompactMode, findCompactMode } from "../../session/compact-modes";
@@ -995,24 +995,30 @@ export class CommandController {
 	}
 
 	handleContextCommand(): void {
-		const session = this.ctx.session;
-		if (!session.model) {
+		const target = this.ctx.viewSession;
+		if (!(target instanceof AgentSession)) {
+			this.ctx.showWarning("Context for this agent is not available: its session runs on a worker thread.");
+			return;
+		}
+		if (!target.model) {
 			this.ctx.showWarning("Context usage is unavailable: no model is selected for this session.");
 			return;
 		}
 		// Validate capacity before tokenizing the whole history into a snapshot.
-		const breakdown = computeSessionContextBreakdown(session, { snapcompactSavings: true });
+		const breakdown = computeSessionContextBreakdown(target, { snapcompactSavings: true });
 		if (!(breakdown.contextWindow > 0) || !Number.isFinite(breakdown.contextWindow)) {
 			this.ctx.showWarning("Context usage is unavailable: the model's context window is unknown or invalid.");
 			return;
 		}
-		const data = buildSessionContextView(session, breakdown);
+		const data = buildSessionContextView(target, breakdown);
 		this.#clearReport();
 		this.#closeReportSheet();
+		const focusedAgentId = this.ctx.focusedAgentId;
 		const viewer = new ContextViewer(data, {
 			onClose: () => this.#closeReportSheet(),
 			requestRender: () => this.ctx.ui.requestRender(),
 			getRows: () => this.ctx.ui.terminal.rows,
+			title: focusedAgentId ? `Context · ${focusedAgentId}` : undefined,
 		});
 		this.#showFullscreenSheet(viewer);
 		this.ctx.ui.requestRender();

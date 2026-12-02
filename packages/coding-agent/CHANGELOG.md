@@ -22,6 +22,7 @@
 - The `/models` Roles view has an `i` info key on each role row that opens a panel under the list with the role's description (the built-in text, or `modelTags.<role>.description`), the agents that use it (`Used by`), and its current model. Esc closes the panel before the hub, and `i` with an active search query still edits the query.
 
 - Compaction models are configured per active model with the `compaction.models` setting (default `{}`), a map from an exact `provider/id` selector to the model that writes its summaries. Compaction tries the mapped model first and then the session model; unmapped models use the session model alone. Model presets accept the same map as `compactionModels`, saved, applied, and restored with the session pin like `retry.fallbackChains`. The per-model `compactionModel` field is no longer consulted for compaction, and the chat-role and largest-context fallbacks were removed from the compaction chain.
+- `/context` works in a focused subagent view: it opens the same fullscreen context viewer for the focused agent's system prompt, tool schemas, skills, rules and messages, titled `Context · <agent id>` so it is never mistaken for the main session. A focused agent on a worker thread gets one explicit "not available" warning instead of the viewer. The `/context` autocomplete description reads the viewed session's usage while focused, and reads "Context: unavailable" when the viewed session is remote.
 
 ### Changed
 

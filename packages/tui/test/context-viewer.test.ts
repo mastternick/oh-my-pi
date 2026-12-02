@@ -745,3 +745,28 @@ describe("ContextViewer layout", () => {
 		}
 	});
 });
+
+describe("ContextViewer title", () => {
+	it("defaults the overview title to Context and keeps it in the native head", () => {
+		const viewer = new ContextViewer(fixture(), { onClose: () => {}, requestRender: () => {}, getRows: () => 24 });
+		viewers.push(viewer);
+		expect(Bun.stripANSI(viewer.render(100).join("\n"))).toContain("Context · ");
+		const head = viewer.nativeOverlay.head;
+		const headText = typeof head === "string" ? head : (head ?? []).map(part => part.t).join("");
+		expect(headText).toMatch(/^Context · /);
+	});
+
+	it("uses a custom title in the overview panel and the native head", () => {
+		const viewer = new ContextViewer(fixture(), {
+			onClose: () => {},
+			requestRender: () => {},
+			getRows: () => 24,
+			title: "Context · Worker",
+		});
+		viewers.push(viewer);
+		expect(Bun.stripANSI(viewer.render(100).join("\n"))).toContain("Context · Worker · ");
+		const head = viewer.nativeOverlay.head;
+		const headText = typeof head === "string" ? head : (head ?? []).map(part => part.t).join("");
+		expect(headText).toMatch(/^Context · Worker · /);
+	});
+});

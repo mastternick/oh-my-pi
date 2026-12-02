@@ -139,7 +139,8 @@ function nativeLoopback({
 	hangBody = false,
 	delayPrimaryMs = 0,
 	configuredFallback = true,
-}: { hangBody?: boolean; delayPrimaryMs?: number; configuredFallback?: boolean } = {}) {
+	failPrimary = false,
+}: { hangBody?: boolean; delayPrimaryMs?: number; configuredFallback?: boolean; failPrimary?: boolean } = {}) {
 	const attempted: string[] = [];
 	const started = Promise.withResolvers<void>();
 	const pending = Promise.withResolvers<Response>();
@@ -151,6 +152,7 @@ function nativeLoopback({
 		async fetch(request) {
 			const { model } = (await request.json()) as { model: string };
 			attempted.push(model);
+			if (model === "loopback-primary" && failPrimary) return new Response("rejected", { status: 400 });
 			if (model === "loopback-primary" && !healthy) {
 				started.resolve();
 				return hangBody
@@ -1310,6 +1312,17 @@ describe("ChainJudge", () => {
 		expect(fixture.attempted).toEqual(["loopback-primary", "loopback-backup"]);
 	}, 7_000);
 
+	it("keeps the native attempt deadline for judges that do not set unboundedAttempts", async () => {
+		// Real platform clock: the fixture's attempt deadline fires inside the loopback server's network timers, which fake timers cannot drive.
+		using fixture = nativeLoopback({ hangBody: true });
+		const result = await new ChainJudge(fixture.deps).judge({
+			state: "locate the scheduler",
+			questions: { level: TIER_QUESTION },
+		});
+		expect(result.model).toBe("loopback-backup");
+		expect(fixture.attempted).toEqual(["loopback-primary", "loopback-backup"]);
+	}, 7_000);
+
 	it("bounds native attempts through withCandidate even when the callback omits options", async () => {
 		using fixture = nativeLoopback();
 		const result = await new ChainJudge(fixture.deps).withCandidate(candidate =>
@@ -1335,6 +1348,56 @@ describe("ChainJudge", () => {
 		const recovered = await new ChainJudge(fixture.deps).judge(request);
 		expect(recovered.model).toBe("loopback-primary");
 		expect(fixture.attempted).toEqual(["loopback-primary", "loopback-primary"]);
+	});
+
+	it("awaits a slow healthy native primary under unboundedAttempts instead of failing over", async () => {
+		using fixture = nativeLoopback({ delayPrimaryMs: 600 });
+		fixture.recover();
+		const result = await new ChainJudge({ ...fixture.deps, unboundedAttempts: true }).judge({
+			state: "locate the scheduler",
+			questions: { level: TIER_QUESTION },
+		});
+		expect(result.model).toBe("loopback-primary");
+		expect(fixture.attempted).toEqual(["loopback-primary"]);
+	}, 7_000);
+
+	it("falls through an erroring native primary to the next candidate under unboundedAttempts", async () => {
+		using fixture = nativeLoopback({ failPrimary: true });
+		const result = await new ChainJudge({ ...fixture.deps, unboundedAttempts: true }).judge({
+			state: "locate the scheduler",
+			questions: { level: TIER_QUESTION },
+		});
+		expect(result.model).toBe("loopback-backup");
+		expect(fixture.attempted).toEqual(["loopback-primary", "loopback-backup"]);
+	}, 7_000);
+
+	it("falls through a provider TimeoutError to the next candidate under unboundedAttempts", async () => {
+		using fixture = nativeLoopback();
+		fixture.recover();
+		const request = { state: "locate the scheduler", questions: { level: TIER_QUESTION } };
+		let calls = 0;
+		const result = await new ChainJudge({ ...fixture.deps, unboundedAttempts: true }).withCandidate(candidate => {
+			calls += 1;
+			if (calls === 1) throw Object.assign(new Error("provider timed out"), { name: "TimeoutError" });
+			return candidate.judge(request);
+		});
+		expect(calls).toBe(2);
+		expect(result.model).toBe("loopback-backup");
+	}, 7_000);
+
+	it("propagates caller cancellation of a hung native attempt under unboundedAttempts", async () => {
+		using fixture = nativeLoopback();
+		const controller = new AbortController();
+		const request = { state: "locate the scheduler", questions: { level: TIER_QUESTION } };
+		const pending = new ChainJudge({ ...fixture.deps, unboundedAttempts: true }).withCandidate(
+			candidate => candidate.judge(request),
+			{ signal: controller.signal },
+		);
+		await fixture.started;
+		const reason = new Error("superseded");
+		controller.abort(reason);
+		await expect(pending).rejects.toBe(reason);
+		expect(fixture.attempted).toEqual(["loopback-primary"]);
 	});
 
 	it.each(["credentials", "headers"] as const)(

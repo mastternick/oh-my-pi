@@ -7,6 +7,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { classifyDifficulty } from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ModelControls, type ModelControlsHost } from "@oh-my-pi/pi-coding-agent/session/model-controls";
 import {
 	AUTO_THINKING,
 	clampAutoThinkingEffort,
@@ -521,5 +522,100 @@ describe("auto thinking classifier helpers", () => {
 			expect(parseThinkingLevel(selector)).toBeUndefined();
 			expect(parseConfiguredThinkingLevel(selector)).toBeUndefined();
 		}
+	});
+
+	function autoControls(
+		deps: { settings: Settings; registry: ModelRegistry },
+		target: Model,
+		generation: () => number,
+		events: Array<{ type: string; thinkingLevel?: unknown }>,
+	): ModelControls {
+		const sessionManager = {
+			getSessionId: () => "auto-session",
+			getLeafId: () => null,
+			appendThinkingLevelChange: () => "thinking-entry",
+		};
+		return new ModelControls(
+			{
+				agent: {
+					setThinkingLevel: () => {},
+					setDisableReasoning: () => {},
+					metadataForProvider: () => undefined,
+					telemetry: undefined,
+				},
+				settings: deps.settings,
+				modelRegistry: deps.registry,
+				sessionManager,
+				model: () => target,
+				sessionId: () => "auto-session",
+				promptGeneration: generation,
+				magicKeywordEnabled: () => false,
+				emit: (event: { type: string; thinkingLevel?: unknown }) => {
+					events.push(event);
+				},
+				emitNotice: () => {},
+			} as unknown as ModelControlsHost,
+			{ thinkingLevel: AUTO_THINKING },
+		);
+	}
+
+	it("applies a judge answer that arrives after 60 s instead of dropping it at a 4 s timer", async () => {
+		vi.useFakeTimers();
+		try {
+			const target = buildLadderModel("mock-xhigh", XHIGH_LADDER);
+			const fixture = createOnlineFixture(target, "high");
+			const gate = Promise.withResolvers<void>();
+			fixture.completeSimpleMock.mockImplementation(async () => {
+				await gate.promise;
+				return { stopReason: "stop", content: [{ type: "text", text: "low" }] } as never;
+			});
+			const events: Array<{ type: string; thinkingLevel?: unknown }> = [];
+			const controls = autoControls(fixture.deps, target, () => 0, events);
+			const pending = controls.applyAutoThinkingLevel("redesign the scheduler", 0);
+			vi.advanceTimersByTime(60_000);
+			gate.resolve();
+			await pending;
+			expect(fixture.completeSimpleMock).toHaveBeenCalled();
+			// "low" differs from the provisional fallback ("high"), so only an applied answer passes.
+			expect(events).toContainEqual(
+				expect.objectContaining({ type: "thinking_level_changed", thinkingLevel: Effort.Low }),
+			);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("applies the fallback level without throwing when every judge candidate errors", async () => {
+		const target = buildLadderModel("mock-xhigh", XHIGH_LADDER);
+		const fixture = createOnlineFixture(target, "high");
+		fixture.completeSimpleMock.mockRejectedValue(new Error("503 overloaded"));
+		const events: Array<{ type: string; thinkingLevel?: unknown }> = [];
+		const controls = autoControls(fixture.deps, target, () => 0, events);
+		await expect(controls.applyAutoThinkingLevel("redesign the scheduler", 0)).resolves.toBeUndefined();
+		expect(fixture.completeSimpleMock).toHaveBeenCalled();
+		expect(events.some(event => event.type === "thinking_level_changed")).toBe(true);
+	});
+
+	it("drops a pending judgment whose turn was superseded and does not hang the turn", async () => {
+		const target = buildLadderModel("mock-xhigh", XHIGH_LADDER);
+		const fixture = createOnlineFixture(target, "high");
+		const started = Promise.withResolvers<void>();
+		fixture.completeSimpleMock.mockImplementation((_model, _context, options) => {
+			const { promise, reject } = Promise.withResolvers<never>();
+			options?.signal?.addEventListener("abort", () => reject(options.signal?.reason));
+			started.resolve();
+			return promise;
+		});
+		let generation = 0;
+		const events: Array<{ type: string; thinkingLevel?: unknown }> = [];
+		const controls = autoControls(fixture.deps, target, () => generation, events);
+		const controller = new AbortController();
+		const pending = controls.applyAutoThinkingLevel("redesign the scheduler", 0, undefined, controller.signal);
+		// Abort only once the judge request is in flight, so the test exercises cancelling a pending judgment.
+		await started.promise;
+		generation = 1;
+		controller.abort(new Error("superseded"));
+		await pending;
+		expect(events.some(event => event.type === "thinking_level_changed")).toBe(false);
 	});
 });

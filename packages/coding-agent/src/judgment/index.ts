@@ -146,6 +146,12 @@ export interface JudgeDeps {
 	 * candidate kind (not only native ones), and a candidate that has not answered by then counts as failed.
 	 */
 	attemptTimeoutMs?: number;
+	/**
+	 * Opt-in: no per-candidate deadline for any candidate kind (native included) and no timed-out-route skip.
+	 * A slow healthy candidate is awaited until it answers or the caller aborts; errors still fall through the
+	 * chain (rejections, cooldowns, unavailable reasons) exactly as usual. Takes precedence over `attemptTimeoutMs`.
+	 */
+	unboundedAttempts?: boolean;
 	/** `"always"` also appends the compatible session model when the chain has native candidates. */
 	sessionFallback?: "always";
 }
@@ -742,6 +748,7 @@ export class ChainJudge implements Judge {
 		// A slow judge only gives way to a configured fallback: the attempt deadline and the timed-out-route skip
 		// apply while an explicit candidate remains, and a timeout never hands the work to an implicit candidate.
 		// A caller ceiling (`guarded`) applies to every candidate and lets the chain fall through past timeouts.
+		// `unboundedAttempts` removes every deadline and timed-out skip; only errors move the chain on.
 		const lastExplicitIndex = candidates.findLastIndex(candidate => candidate.explicit);
 		let timedOutBefore = false;
 		for (const [index, candidate] of candidates.entries()) {
@@ -749,7 +756,7 @@ export class ChainJudge implements Judge {
 				throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("judgment aborted");
 			}
 			if (timedOutBefore && !candidate.explicit && !guarded) continue;
-			const timeoutApplies = guarded || index < lastExplicitIndex;
+			const timeoutApplies = !this.#deps.unboundedAttempts && (guarded || index < lastExplicitIndex);
 			const identity = formatModelStringWithRouting(candidate.model);
 			const rejection = rejections.get(identity);
 			if (rejection !== undefined) {
@@ -792,7 +799,9 @@ export class ChainJudge implements Judge {
 				}
 				const timedOut =
 					timeout !== undefined && (timeout.aborted || (error instanceof Error && error.name === "TimeoutError"));
-				if (!timedOut && isAbortOrTimeout(error)) throw error;
+				// Under `unboundedAttempts` no deadline of ours is armed and a caller abort was handled above, so an
+				// abort/timeout here came from the provider: it is an error like any other and moves the chain on.
+				if (!timedOut && !this.#deps.unboundedAttempts && isAbortOrTimeout(error)) throw error;
 				const rejected = rejectionOf(error);
 				if (rejected) {
 					const fresh = !rejections.has(identity);

@@ -159,6 +159,8 @@ export async function classifyDifficulty(
 		onUsage: deps.onUsage,
 		onDecision: deps.onDecision,
 		telemetry: deps.telemetry,
+		// The user's contract: wait for the judge whenever it can answer; only an error moves to the next candidate.
+		unboundedAttempts: true,
 		cache: sharedJudgmentCache(),
 	});
 	const solutionSpace = input.solutionSpace?.trim();

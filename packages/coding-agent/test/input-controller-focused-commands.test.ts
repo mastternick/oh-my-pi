@@ -2,10 +2,11 @@
  * Focused subagent views are chat-only, except for viewer-scoped commands: `/btw`
  * asks a side question about the focused transcript, `/copy` picks from it,
  * `/export` writes the focused agent's own transcript (with its nested subagents),
- * `/jobs` lists the focused agent's background jobs, `/usage` reports account-wide
- * limits, and the model and thinking controls (`/model`, `/switch`, `/effort`, their
- * keys) act on the focused agent's session. Everything else, and mutating forms such
- * as `/usage reset` and `/jobs kill`, still requires returning to main.
+ * `/jobs` lists the focused agent's background jobs, `/context` breaks down the focused
+ * agent's context, `/usage` reports account-wide limits, and the model and thinking
+ * controls (`/model`, `/switch`, `/effort`, their keys) act on the focused agent's
+ * session. Everything else, and mutating forms such as `/usage reset` and `/jobs kill`,
+ * still requires returning to main.
  *
  * Failure mode if this regresses: these commands silently do nothing (or steer the
  * agent) in a focused view, `/copy` or `/export` reads the main session instead of
@@ -13,12 +14,21 @@
  * the agent.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import * as path from "node:path";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { BUILTIN_SESSION_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-session";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
+import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState } from "./helpers/settings-test-state";
 
 function createFocusedContext() {
@@ -65,6 +75,7 @@ function createFocusedContext() {
 		showStatus: vi.fn(),
 		showError: vi.fn(),
 		updatePendingMessagesDisplay: vi.fn(),
+		handleContextCommand: vi.fn(),
 		handleUsageCommand: vi.fn(async () => {}),
 		handleExportCommand: vi.fn(async () => {}),
 		handleBtwCommand: vi.fn(async () => {}),
@@ -102,6 +113,12 @@ describe("focused subagent view slash commands", () => {
 	it("runs /usage from the focused view", async () => {
 		const { raw, prompt } = await submit("/usage");
 		expect(raw.handleUsageCommand).toHaveBeenCalledTimes(1);
+		expect(prompt).not.toHaveBeenCalled();
+	});
+
+	it("runs /context from the focused view instead of refusing it", async () => {
+		const { raw, prompt } = await submit("/context");
+		expect(raw.handleContextCommand).toHaveBeenCalledTimes(1);
 		expect(prompt).not.toHaveBeenCalled();
 	});
 
@@ -299,5 +316,119 @@ describe("focused subagent view slash commands", () => {
 		expect(viewExport).toHaveBeenCalledTimes(1);
 		expect(mainExport).not.toHaveBeenCalled();
 		expect(showStatus).toHaveBeenCalledWith("Session exported to: worker.html");
+	});
+
+	it("builds /context from the viewed session, not the main session", () => {
+		const showWarning = vi.fn();
+		const showOverlay = vi.fn();
+		const viewSession = Object.create(AgentSession.prototype) as AgentSession;
+		Object.defineProperty(viewSession, "model", { value: undefined });
+		const ctx = {
+			session: { model: { id: "main-model" } },
+			viewSession,
+			showWarning,
+			showStatus: vi.fn(),
+			ui: { requestRender: vi.fn(), showOverlay, terminal: { rows: 24 } },
+		} as unknown as InteractiveModeContext;
+
+		new CommandController(ctx).handleContextCommand();
+
+		expect(showWarning).toHaveBeenCalledWith("Context usage is unavailable: no model is selected for this session.");
+		expect(showOverlay).not.toHaveBeenCalled();
+	});
+
+	it("refuses /context for a viewed session that runs on a worker thread", () => {
+		const showWarning = vi.fn();
+		const showOverlay = vi.fn();
+		const ctx = {
+			session: { model: { id: "main-model" } },
+			viewSession: { model: { id: "worker-model" } },
+			showWarning,
+			showStatus: vi.fn(),
+			ui: { requestRender: vi.fn(), showOverlay, terminal: { rows: 24 } },
+		} as unknown as InteractiveModeContext;
+
+		new CommandController(ctx).handleContextCommand();
+
+		expect(showWarning).toHaveBeenCalledWith(
+			"Context for this agent is not available: its session runs on a worker thread.",
+		);
+		expect(showOverlay).not.toHaveBeenCalled();
+	});
+
+	it("builds /context from a real viewed session and titles the viewer for the focused agent", async () => {
+		initTheme();
+		const settingsState = beginSettingsTest();
+		const tempDir = TempDir.createSync("@pi-focused-context-");
+		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
+		let viewSession: AgentSession | undefined;
+		try {
+			await Settings.init({ inMemory: true, cwd: tempDir.path() });
+			const modelRegistry = new ModelRegistry(authStorage);
+			const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
+			viewSession = new AgentSession({
+				agent: new Agent({
+					getApiKey: () => "test-key",
+					initialState: { model, systemPrompt: ["focused system block"], tools: [] },
+					streamFn: createMockModel({ responses: [{ content: ["unused"] }] }).stream,
+				}),
+				sessionManager: SessionManager.inMemory(tempDir.path()),
+				settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
+				modelRegistry,
+				autoTitle: false,
+			});
+			// Any read of the main session throws, so the breakdown must come from the viewed session alone.
+			const mainSession = new Proxy(
+				{},
+				{
+					get: (_target, property) => {
+						throw new Error(`main session read: ${String(property)}`);
+					},
+				},
+			);
+			const showWarning = vi.fn();
+			const showOverlay = vi.fn((_component: unknown, _options: unknown) => ({ hide: vi.fn() }));
+			const ctx = {
+				session: mainSession,
+				viewSession,
+				focusedAgentId: "Worker",
+				showWarning,
+				reportContainer: { children: [], clear: vi.fn(), dispose: vi.fn() },
+				editorContainer: { children: [] },
+				editor: {},
+				ui: { requestRender: vi.fn(), showOverlay, setFocus: vi.fn(), terminal: { rows: 24 } },
+			} as unknown as InteractiveModeContext;
+
+			new CommandController(ctx).handleContextCommand();
+
+			expect(showWarning).not.toHaveBeenCalled();
+			expect(showOverlay).toHaveBeenCalledTimes(1);
+			const viewer = showOverlay.mock.calls[0]![0] as { render(width: number): readonly string[] };
+			const rendered = viewer
+				.render(120)
+				.map(line => Bun.stripANSI(line))
+				.join("\n");
+			expect(rendered).toContain("Context · Worker");
+			expect(rendered).toContain(model.name);
+
+			const hint = BUILTIN_SESSION_SLASH_COMMANDS.find(
+				spec => spec.name === "context",
+			)?.getTuiAutocompleteDescription;
+			expect(hint?.({ ctx } as never)).toMatch(/^Context: \d+%/);
+		} finally {
+			await viewSession?.dispose();
+			authStorage.close();
+			tempDir.removeSync();
+			restoreSettingsTestState(settingsState);
+		}
+	});
+
+	it("shows the /context autocomplete hint as unavailable for a remote viewed session", () => {
+		const command = BUILTIN_SESSION_SLASH_COMMANDS.find(spec => spec.name === "context");
+		const runtime = {
+			ctx: { viewSession: { getContextUsage: () => ({ percent: 10, tokens: 1, contextWindow: 10 }) } },
+		};
+		expect(command?.getTuiAutocompleteDescription?.(runtime as never)).toBe("Context: unavailable");
 	});
 });

@@ -83,11 +83,22 @@ describe("SelectorController model selector writes", () => {
 		return { controller, showError, showStatus };
 	}
 
+	/** Resolves once the hub has been refreshed by both its persona catalog load and its advisor child facts load. */
+	let hubReady: Promise<void> = Promise.resolve();
+
 	function openModelHub(controller: SelectorController): modelHubModule.ModelHubCallbacks {
 		let callbacks: modelHubModule.ModelHubCallbacks | undefined;
+		const loaded = Promise.withResolvers<void>();
+		hubReady = loaded.promise;
+		let refreshes = 0;
 		vi.spyOn(modelHubModule, "ModelHubComponent").mockImplementation(function (...args: unknown[]) {
 			callbacks = args[4] as modelHubModule.ModelHubCallbacks;
-			return { refreshAfterExternalMutation: () => {}, dispose: () => {} };
+			return {
+				refreshAfterExternalMutation: () => {
+					if (++refreshes === 2) loaded.resolve();
+				},
+				dispose: () => {},
+			};
 		} as never);
 		controller.showModelSelector();
 		if (!callbacks) throw new Error("model hub was not opened");
@@ -111,17 +122,6 @@ describe("SelectorController model selector writes", () => {
 		controller.showModelSelector({ temporaryOnly: true });
 		if (!opened) throw new Error("model picker was not opened");
 		return opened;
-	}
-
-	/** Yield to the event loop until `check` holds; no fixed wall-clock delay. */
-	async function waitUntil(check: () => boolean, message: string): Promise<void> {
-		for (let attempt = 0; attempt < 50; attempt++) {
-			if (check()) return;
-			const { promise, resolve } = Promise.withResolvers<void>();
-			setImmediate(resolve);
-			await promise;
-		}
-		if (!check()) throw new Error(message);
 	}
 
 	async function writePersonaCatalog(agentDir: string): Promise<void> {
@@ -402,19 +402,118 @@ describe("SelectorController model selector writes", () => {
 		const settings = await Settings.init({ agentDir, cwd: tempDir.path() });
 		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
 		const apply = vi.spyOn(session!, "applyAdvisorConfigs");
-		let captured: advisorConfigModule.AdvisorConfigCallbacks | undefined;
+		const overlayOpened = Promise.withResolvers<advisorConfigModule.AdvisorConfigCallbacks>();
 		vi.spyOn(advisorConfigModule, "AdvisorConfigOverlayComponent").mockImplementation(function (...args: unknown[]) {
-			captured = args[4] as advisorConfigModule.AdvisorConfigCallbacks;
+			overlayOpened.resolve(args[4] as advisorConfigModule.AdvisorConfigCallbacks);
 			return {} as never;
 		} as never);
 
 		controller.showAdvisorConfigure();
-		await waitUntil(() => captured !== undefined, "advisor configure overlay did not open");
+		const captured = await overlayOpened.promise;
 		const doc: WatchdogConfigDoc = { advisors: [{ name: "Critic", instructions: "@personas/critic.md" }] };
-		await captured!.save("user", doc);
+		await captured.save("user", doc);
 
 		expect(apply).toHaveBeenCalledTimes(1);
 		expect((await loadWatchdogConfigFile(path.join(agentDir, "WATCHDOG.yml"))).advisors).toEqual(doc.advisors);
 		expect(showError).not.toHaveBeenCalled();
+	});
+
+	it("shows child facts for user and project advisors and opens the edited advisor's instructions", async () => {
+		const agentDir = tempDir.join("agent");
+		await Bun.write(
+			path.join(agentDir, "personas", "catalog.yml"),
+			[
+				"defaults:",
+				"  reviewMode: agent-end",
+				"  tools: [read, grep, glob]",
+				"personas:",
+				"  - slug: critic",
+				"    label: Constructive critic",
+				"    description: Flags weak claims",
+				"    defaults:",
+				"      reviewMode: turn",
+				"      reviewInterval: 3",
+			].join("\n"),
+		);
+		await Bun.write(path.join(agentDir, "personas", "critic.md"), "You are a constructive critic.\nFlag weak claims.");
+		await Bun.write(
+			path.join(tempDir.path(), "WATCHDOG.yml"),
+			[
+				"advisors:",
+				"  - name: Project reviewer",
+				'    model: "@advisor-proj, @advisor"',
+				"    instructions: |",
+				"      Check the diff first.",
+				"      Then the tests.",
+			].join("\n"),
+		);
+		const settings = await Settings.init({ agentDir, cwd: tempDir.path() });
+		const { controller } = start(settings, model("claude-sonnet-4-5"));
+		const callbacks = openModelHub(controller);
+
+		await hubReady;
+		const project = callbacks.getChildRoleInfo?.("advisor-proj", "advisor");
+		expect(project?.details).toEqual(
+			expect.arrayContaining([
+				["Model", "@advisor-proj, @advisor"],
+				["Tools", "read, grep, glob (default)"],
+				["Review", "turn · every 1 eligible update"],
+				["Scope", "project"],
+				["Instructions", "Check the diff first."],
+			]),
+		);
+		expect(callbacks.getChildRoleInfo?.("advisor-proj", "lint")).toBeUndefined();
+
+		expect(await callbacks.onAddChildRole?.("advisor", "critic")).toBe("advisor-critic");
+		const user = callbacks.getChildRoleInfo?.("advisor-critic", "advisor");
+		expect(user?.description).toBe("Flags weak claims");
+		expect(user?.details).toEqual(
+			expect.arrayContaining([
+				["Model", "@advisor-critic, @advisor"],
+				["Review", "turn · every 3 eligible updates"],
+				["Scope", "user"],
+				["Instructions", "You are a constructive critic."],
+			]),
+		);
+	});
+
+	it("edit on an advisor child row opens the defining scope's overlay on that advisor's instructions", async () => {
+		const agentDir = tempDir.join("agent");
+		await writePersonaCatalog(agentDir);
+		await Bun.write(
+			path.join(tempDir.path(), "WATCHDOG.yml"),
+			["advisors:", "  - name: Project reviewer", '    model: "@advisor-proj, @advisor"'].join("\n"),
+		);
+		const settings = await Settings.init({ agentDir, cwd: tempDir.path() });
+		const { controller } = start(settings, model("claude-sonnet-4-5"));
+		const callbacks = openModelHub(controller);
+		await hubReady;
+		await callbacks.onAddChildRole?.("advisor", "critic");
+
+		const opened: unknown[][] = [];
+		const overlayOpenWaiters: Array<() => void> = [];
+		vi.spyOn(advisorConfigModule, "AdvisorConfigOverlayComponent").mockImplementation(function (...args: unknown[]) {
+			opened.push(args);
+			overlayOpenWaiters.shift()?.();
+			return {} as never;
+		} as never);
+		const nextOverlayOpen = (): Promise<void> => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			overlayOpenWaiters.push(resolve);
+			return promise;
+		};
+
+		// Each scope's WATCHDOG file holds only this one advisor, so its index in that file is 0.
+		const userOpen = nextOverlayOpen();
+		callbacks.onEditChildRole?.("advisor-critic", "advisor");
+		await userOpen;
+		expect(opened[0]?.[2]).toBe("user");
+		expect(opened[0]?.[5]).toBe(0);
+
+		const projectOpen = nextOverlayOpen();
+		callbacks.onEditChildRole?.("advisor-proj", "advisor");
+		await projectOpen;
+		expect(opened[1]?.[2]).toBe("project");
+		expect(opened[1]?.[5]).toBe(0);
 	});
 });

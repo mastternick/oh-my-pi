@@ -30,9 +30,9 @@ import type { Component, TUI } from "../tui";
 import { extractPrintableText, matchesKey } from "../keys";
 import { FuzzyCorpus } from "../fuzzy";
 import { formatKeyHint, formatKeyHints } from "../app-keybindings";
-import { boundKeys, editorKey, editorKeys } from "../chrome/keybinding-hints";
+import { editorKey, editorKeys } from "../chrome/keybinding-hints";
 import type { KeyName } from "../key-hint-format";
-import { col, compact, kbd, md, node, span, text } from "../native/describe";
+import { col, compact, md, node, span, text } from "../native/describe";
 import { CLOSE_ACTION, type PickerEvent, picker, pickerAction, pickerEvent } from "../native/picker";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import { actionHint, hintsRow, type NativeHint } from "../native/overlay";
@@ -111,7 +111,6 @@ export interface ModelHubSource extends ModelBrowserSource {
 	readonly fallbackChains: Record<string, string[]>;
 	readonly compactionModels: Record<string, string>;
 	readonly modelRoleStorage: "global" | "project";
-	readonly cycleOrder: readonly string[];
 	getProjectModelRole(role: string): string | undefined;
 	getGlobalModelRole(role: string): string | undefined;
 	getModelRoleSource(role: string): "global" | "project" | "default";
@@ -193,8 +192,6 @@ export interface ModelHubCallbacks {
 	 * advances the hub's preset cursor, so the next press moves past it.
 	 */
 	onSwitchPreset?: (name: string) => void | Promise<void>;
-	/** Persist a new quick-switch cycle order (the ctrl+p role cycle). */
-	onCycleOrderChange?: (order: string[]) => void;
 	/**
 	 * Persist typed text as `model`'s own compaction limit: a token base the
 	 * policy scales (`400k`), a fixed trigger (`f400k`), a percentage (`80%`), or
@@ -220,6 +217,13 @@ export interface ModelHubCallbacks {
 	onAddChildRole?: (parent: string, templateId: string) => Promise<string>;
 	/** Remove an inheriting child role; only offered when the parent's role info marks it `removable`. */
 	onRemoveChildRole?: (role: string) => Promise<void>;
+	/** Info-panel facts for a child row (e.g. an advisor instance); undefined hides `i`. */
+	getChildRoleInfo?: (
+		role: string,
+		parent: string,
+	) => { description?: string; details: [string, string][]; editable?: boolean } | undefined;
+	/** `e` on a child row: open its editor (advisors: instructions). Shown only when the child's info sets `editable`. */
+	onEditChildRole?: (role: string, parent: string) => void;
 	onCancel: () => void;
 }
 
@@ -320,7 +324,6 @@ type RolesAction =
 	| "pick"
 	| "clear"
 	| "fallback"
-	| "cycle"
 	| "earlier"
 	| "later"
 	| "raise"
@@ -333,18 +336,22 @@ type RolesAction =
 	| "nextPreset"
 	| "prevPreset"
 	| "addChild"
-	| "info";
+	| "info"
+	| "edit";
+
+/** Row a Roles info panel describes: a role, or a child role under its parent (`parent` set). */
+type RoleInfoTarget = { role: string; parent?: string };
 
 /** Printable keys of the Roles view and the command each runs. */
 const ROLES_ACTION_KEYS: Record<string, RolesAction> = {
 	x: "clear",
 	f: "fallback",
 	i: "info",
-	c: "cycle",
+	e: "edit",
+	c: "compactor",
 	n: "new",
 	t: "thinking",
 	k: "compaction",
-	m: "compactor",
 	s: "save",
 	a: "addChild",
 	// Letter twins of ctrl+←/→, which macOS reserves for switching Spaces.
@@ -566,7 +573,7 @@ export class ModelHubComponent implements Component {
 	#catalogRefreshing = false;
 	#kindTabsMemo: { candidates: readonly ModelBrowserItem[]; tabs: TspPickerProps["tabs"] } | undefined;
 	#pickerRoleItems:
-		| { rows: readonly RolesRow[]; roles: RoleAssignments; cycle: string; items: readonly TspPickerItem[] }
+		| { rows: readonly RolesRow[]; roles: RoleAssignments; items: readonly TspPickerItem[] }
 		| undefined;
 	#pickerRolePreview:
 		| {
@@ -1031,46 +1038,60 @@ export class ModelHubComponent implements Component {
 	}
 
 	/**
-	 * Rebuild the Roles view rows: each visible role followed by its
-	 * fallback-chain entries, then model-oriented chains (`provider/model-id`
-	 * and `provider/*` keys) as headed groups.
+	 * Rebuild the Roles view rows: each visible role followed by its fallback-chain entries and child roles (each
+	 * child with its own fallback entries), then model-oriented chains (`provider/model-id` and `provider/*` keys)
+	 * as headed groups.
 	 */
 	#buildRolesRows(): void {
+		this.#rolesRows = this.#layoutRolesRows(this.#roleTab);
+	}
+
+	/** Model a row's compaction sub-row names: its own model, only when `compactionModels` routes it to another compactor. */
+	#compactionRowModel(row: RolesRow): string | undefined {
+		const model = this.#compactionSubject(row);
+		const compactor = model ? this.#settings.compactionModels[model] : undefined;
+		return model && compactor && compactor !== model ? model : undefined;
+	}
+
+	/** Roles-view rows for `tab`, in the order they render: a role, its fallbacks, then its children with their fallbacks. */
+	#layoutRolesRows(tab: RoleTab): RolesRow[] {
 		const rows: RolesRow[] = [];
 		const chains = this.#fallbackChains();
-		// Each role or fallback row whose model resolves gets a compaction sub-row beneath it.
 		const addRow = (row: RolesRow): void => {
 			rows.push(row);
-			const model = this.#compactionSubject(row);
+			const model = this.#compactionRowModel(row);
 			if (model) {
-				const parent = rolesRowKey(row, rows.length - 1);
 				rows.push({
 					kind: "compaction",
-					parent,
+					parent: rolesRowKey(row, rows.length - 1),
 					model,
 					compactor: this.#settings.compactionModels[model] || undefined,
 				});
 			}
 		};
+		const addFallbacks = (role: string): void => {
+			const chain = chains[role] ?? [];
+			for (let i = 0; i < chain.length; i++) addRow({ kind: "fallback", role, chainIndex: i, selector: chain[i] });
+		};
 		const appendRoles = (roles: ReadonlyArray<string>): void => {
 			for (const role of roles) {
 				addRow({ kind: "role", role });
-				for (const child of this.#childRoleIds(role)) rows.push({ kind: "childRole", role: child, parent: role });
-				const chain = chains[role] ?? [];
-				for (let i = 0; i < chain.length; i++) {
-					addRow({ kind: "fallback", role, chainIndex: i, selector: chain[i] });
+				addFallbacks(role);
+				for (const child of this.#childRoleIds(role)) {
+					rows.push({ kind: "childRole", role: child, parent: role });
+					addFallbacks(child);
 				}
 			}
 		};
 		const visibleRoles = this.#visibleRoleIds();
-		if (this.#roleTab === "all") {
+		if (tab === "all") {
 			const chatRoles = visibleRoles.filter(role => this.#settings.getRoleInfo(role).section === "chat");
 			const kindRoles = visibleRoles.filter(role => this.#settings.getRoleInfo(role).section === "kind");
 			appendRoles(chatRoles);
 			if (chatRoles.length > 0 && kindRoles.length > 0) rows.push({ kind: "separator" });
 			appendRoles(kindRoles);
 		} else {
-			appendRoles(visibleRoles.filter(role => this.#settings.getRoleInfo(role).section === this.#roleTab));
+			appendRoles(visibleRoles.filter(role => this.#settings.getRoleInfo(role).section === tab));
 		}
 		rows.push({ kind: "newRole" });
 		rows.push({ kind: "separator" });
@@ -1078,40 +1099,11 @@ export class ModelHubComponent implements Component {
 			.filter(key => key.includes("/"))
 			.sort();
 		for (const key of modelKeys) {
-			const chain = chains[key] ?? [];
 			rows.push({ kind: "chainKey", role: key });
-			for (let i = 0; i < chain.length; i++) {
-				addRow({ kind: "fallback", role: key, chainIndex: i, selector: chain[i] });
-			}
+			addFallbacks(key);
 		}
 		rows.push({ kind: "newFallback" });
-		this.#rolesRows = rows;
-	}
-
-	/**
-	 * Rows the Roles view lists on the All tab, separators aside: the picker's
-	 * unfiltered `total`, counted in the same rows Tern counts as shown.
-	 */
-	#allRolesRowCount(): number {
-		const chains = this.#fallbackChains();
-		const rowCount = (row: RolesRow): number => (this.#compactionSubject(row) ? 2 : 1);
-		// Two "new" rows, then each role with its children, fallback entries and compaction sub-rows.
-		let count = 2;
-		for (const role of this.#visibleRoleIds()) {
-			count += rowCount({ kind: "role", role });
-			count += this.#childRoleIds(role).length;
-			for (const [chainIndex, selector] of (chains[role] ?? []).entries()) {
-				count += rowCount({ kind: "fallback", role, chainIndex, selector });
-			}
-		}
-		for (const key in chains) {
-			if (!key.includes("/")) continue;
-			count += 1;
-			for (const [chainIndex, selector] of chains[key].entries()) {
-				count += rowCount({ kind: "fallback", role: key, chainIndex, selector });
-			}
-		}
-		return count;
+		return rows;
 	}
 
 	/** Refresh roles + dependent state after a settings mutation (assign/unassign). */
@@ -2065,8 +2057,17 @@ export class ModelHubComponent implements Component {
 		this.#browser.setQuery("");
 		this.#setActiveEntry("roles");
 		this.#focus = "list";
-		const rowIndex = this.#rolesRows.findIndex(row => row.kind === "compaction" && row.model === model);
-		if (rowIndex >= 0) this.#roleIndex = rowIndex;
+		this.#focusCompactionSubject(model);
+	}
+
+	/** Park the cursor on `model`'s compaction row, or on its subject row once that row is hidden (self-compacting). */
+	#focusCompactionSubject(model: string): void {
+		const compactionIndex = this.#rolesRows.findIndex(row => row.kind === "compaction" && row.model === model);
+		const subjectIndex = this.#rolesRows.findIndex(
+			row => row.kind !== "compaction" && this.#compactionSubject(row) === model,
+		);
+		const target = compactionIndex >= 0 ? compactionIndex : subjectIndex;
+		if (target >= 0) this.#roleIndex = target;
 	}
 
 	/** Persist `role`'s chain through the host callback and rebuild dependent state. */
@@ -2273,42 +2274,6 @@ export class ModelHubComponent implements Component {
 		this.#browser.setQuery("");
 		this.#setActiveEntry("roles");
 		this.#focus = "list";
-	}
-
-	// ═══════════════════════════════════════════════════════════════════════
-	// Quick-switch cycle (ctrl+p) editing
-	// ═══════════════════════════════════════════════════════════════════════
-
-	#cycleOrder(): string[] {
-		try {
-			return [...this.#settings.cycleOrder];
-		} catch {
-			return [];
-		}
-	}
-
-	/** Toggle `role`'s membership in the quick-switch cycle (appended at the end). */
-	#toggleCycleMembership(role: string): void {
-		const order = this.#cycleOrder();
-		const index = order.indexOf(role);
-		if (index >= 0) {
-			order.splice(index, 1);
-		} else {
-			order.push(role);
-		}
-		this.#callbacks.onCycleOrderChange?.(order);
-		this.#refreshAfterMutation();
-	}
-
-	/** Move `role` one slot earlier/later within the cycle order. */
-	#moveCycleMembership(role: string, delta: -1 | 1): void {
-		const order = this.#cycleOrder();
-		const index = order.indexOf(role);
-		const target = index + delta;
-		if (index < 0 || target < 0 || target >= order.length) return;
-		[order[index], order[target]] = [order[target], order[index]];
-		this.#callbacks.onCycleOrderChange?.(order);
-		this.#refreshAfterMutation();
 	}
 
 	/** Open the footer name input: a new custom role, or saving the current setup as a model preset. */
@@ -2595,7 +2560,7 @@ export class ModelHubComponent implements Component {
 			this.#closeStrip();
 			return;
 		}
-		if (this.#roleInfoVisibleRole() !== undefined) {
+		if (this.#roleInfoVisible() !== undefined) {
 			this.#roleInfoOpen = false;
 			return;
 		}
@@ -2742,8 +2707,7 @@ export class ModelHubComponent implements Component {
 			return;
 		}
 		// F1/F2 raise and lower a row within its role's primary-plus-fallback list;
-		// F1 on the first fallback promotes it. Shift+↑/↓ keep their existing moves:
-		// cycle order on a role row, a plain neighbour move on a fallback row.
+		// F1 on the first fallback promotes it. Shift+↑/↓ move a fallback row to a neighbour slot.
 		if (matchesKey(data, "f1")) {
 			this.#runRolesAction("raise");
 			return;
@@ -2766,21 +2730,43 @@ export class ModelHubComponent implements Component {
 		}
 	}
 
-	/** Role whose info panel a row selects: role and fallback rows, and a compaction row's parent. */
-	#rolesInfoRole(row: RolesRow | undefined): string | undefined {
+	/** Info target a row selects: role and fallback rows, a compaction row's parent, and child rows the host gives facts for. */
+	#rolesInfoRole(row: RolesRow | undefined): RoleInfoTarget | undefined {
 		const target =
 			row?.kind === "compaction" ? this.#rolesRows.find((r, i) => rolesRowKey(r, i) === row.parent) : row;
-		return target?.kind === "role" || target?.kind === "fallback" ? target.role : undefined;
+		if (target?.kind === "childRole") {
+			return this.#callbacks.getChildRoleInfo?.(target.role, target.parent)
+				? { role: target.role, parent: target.parent }
+				: undefined;
+		}
+		return target?.kind === "role" || target?.kind === "fallback" ? { role: target.role } : undefined;
 	}
 
-	/** Role whose info panel is drawn now; every renderer and the Esc ladder read this one predicate. */
-	#roleInfoVisibleRole(): string | undefined {
+	/** `e` opens a child's editor only when the host wired the callback and marks this child `editable`. */
+	#childRoleEditable(role: string, parent: string): boolean {
+		return (
+			this.#callbacks.onEditChildRole !== undefined &&
+			this.#callbacks.getChildRoleInfo?.(role, parent)?.editable === true
+		);
+	}
+
+	/** Info target drawn now; every renderer and the Esc ladder read this one predicate. */
+	#roleInfoVisible(): RoleInfoTarget | undefined {
 		if (!this.#roleInfoOpen || this.#assigning !== null || this.#activeEntry().kind !== "roles") return undefined;
 		return this.#rolesInfoRole(this.#rolesRows[this.#roleIndex]);
 	}
 
-	/** Facts shown by the Roles info panel, read from the sources the role rows already use. */
-	#roleInfoFacts(role: string): { title: string; description: string; details: [string, string][] } {
+	/** Facts shown by the Roles info panel: a child row's host facts, else the role's from the sources its rows already use. */
+	#roleInfoFacts(target: RoleInfoTarget): { title: string; description: string; details: [string, string][] } {
+		if (target.parent !== undefined) {
+			const child = this.#callbacks.getChildRoleInfo?.(target.role, target.parent);
+			return {
+				title: `@${target.role}`,
+				description: child?.description ?? "No description.",
+				details: child?.details ?? [],
+			};
+		}
+		const role = target.role;
 		const info = this.#settings.getRoleInfo(role);
 		const usage = this.#settings.getRoleAgentUsage?.(role);
 		const primary = usage?.find(entry => entry.position === "primary");
@@ -2791,8 +2777,7 @@ export class ModelHubComponent implements Component {
 		const now = assigned?.model
 			? `${assigned.model.provider}/${assigned.model.id} · thinking ${assigned.thinkingLevel ?? "default"}`
 			: "none";
-		const cycle = this.#cycleOrder().includes(role) ? "yes" : "no";
-		const scope = `${this.#settings.getModelRoleSource(role)} · in cycle: ${cycle}`;
+		const scope = this.#settings.getModelRoleSource(role);
 		return {
 			title: `${info.name}${info.tag ? ` (${info.tag})` : ""} · @${role}`,
 			description: info.description ?? primary?.description ?? "No description.",
@@ -2810,9 +2795,9 @@ export class ModelHubComponent implements Component {
 	 * Classic info panel lines for `role`, wrapped to `width` and capped at `maxLines`. Priority, highest first: the
 	 * title, "Used by" and "Now", the description (cut with an ellipsis when it does not fit), then the other facts.
 	 */
-	#roleInfoLines(role: string, width: number, maxLines: number): string[] {
+	#roleInfoLines(target: RoleInfoTarget, width: number, maxLines: number): string[] {
 		if (maxLines <= 0) return [];
-		const facts = this.#roleInfoFacts(role);
+		const facts = this.#roleInfoFacts(target);
 		const title = truncateToWidth(theme.fg("accent", facts.title), width);
 		const details = facts.details.map(([label, value]) => ({
 			label,
@@ -2846,7 +2831,10 @@ export class ModelHubComponent implements Component {
 				else if (row?.kind === "fallback") this.#removeFallback(row);
 				else if (row?.kind === "chainKey") this.#setFallbackChain(row.role, []);
 				else if (row?.kind === "childRole") this.#clearChildRole(row.role, row.parent);
-				else if (row?.kind === "compaction" && row.compactor) this.#setCompactionModel(row.model, undefined);
+				else if (row?.kind === "compaction" && row.compactor) {
+					this.#setCompactionModel(row.model, undefined);
+					this.#focusCompactionSubject(row.model);
+				}
 				return;
 			case "addChild": {
 				const parent = this.#addChildParent(row);
@@ -2855,7 +2843,12 @@ export class ModelHubComponent implements Component {
 			}
 			case "fallback":
 				if (row?.kind === "newFallback") this.#startAssignFallbackKey();
-				else if (row?.kind === "role" || row?.kind === "chainKey" || row?.kind === "fallback") {
+				else if (
+					row?.kind === "role" ||
+					row?.kind === "chainKey" ||
+					row?.kind === "fallback" ||
+					row?.kind === "childRole"
+				) {
 					this.#startAssignFallback(row.role, null);
 				}
 				return;
@@ -2867,14 +2860,15 @@ export class ModelHubComponent implements Component {
 			case "info":
 				if (this.#rolesInfoRole(row)) this.#roleInfoOpen = !this.#roleInfoOpen;
 				return;
-			case "cycle":
-				if (role) this.#toggleCycleMembership(role);
+			case "edit":
+				if (row?.kind === "childRole" && this.#childRoleEditable(row.role, row.parent)) {
+					this.#callbacks.onEditChildRole?.(row.role, row.parent);
+				}
 				return;
 			case "earlier":
 			case "later": {
 				const delta = action === "earlier" ? -1 : 1;
-				if (role) this.#moveCycleMembership(role, delta);
-				else if (row?.kind === "fallback") this.#moveFallback(row, delta);
+				if (row?.kind === "fallback") this.#moveFallback(row, delta);
 				return;
 			}
 			case "raise":
@@ -3212,17 +3206,16 @@ export class ModelHubComponent implements Component {
 			tagWidth = Math.max(tagWidth, visibleWidth(info.tag ?? info.name ?? rowDef.role));
 		}
 
-		const cycleOrder = this.#cycleOrder();
 		const listFocused = this.#focus === "list";
 		// Window the list around the cursor so entries past the panel height stay
 		// reachable; the trailing indicator line steals one row when clipped.
 		const total = this.#rolesRows.length;
-		const infoRole = this.#roleInfoVisibleRole();
+		const infoTarget = this.#roleInfoVisible();
 		// The info panel shares the list area; capped so at least three list rows stay visible.
-		const infoLines = infoRole
-			? this.#roleInfoLines(infoRole, width, Math.max(0, rows - 5 - this.#rolesRowStart))
+		const infoLines = infoTarget
+			? this.#roleInfoLines(infoTarget, width, Math.max(0, rows - 4 - this.#rolesRowStart))
 			: [];
-		const capacity = Math.max(0, rows - 2 - this.#rolesRowStart - infoLines.length);
+		const capacity = Math.max(0, rows - 1 - this.#rolesRowStart - infoLines.length);
 		const overflow = total > capacity;
 		const viewHeight = overflow ? Math.max(0, capacity - 1) : capacity;
 		this.#roleScrollStart = this.#ensureRoleVisible(viewHeight, total);
@@ -3263,7 +3256,7 @@ export class ModelHubComponent implements Component {
 			if (rowDef.kind === "fallback") {
 				const branch = theme.fg("dim", `${"".padEnd(tagWidth + 3)}↳`);
 				const selector = selected ? theme.fg("accent", rowDef.selector) : theme.fg("muted", rowDef.selector);
-				let line = ` ${cursor} ${branch} ${selector}`;
+				let line = ` ${cursor} ${branch} ${theme.fg("dim", "fallback: ")}${selector}`;
 				line = this.#finishRolesRow(line, width, hovered);
 				lines.push(line);
 				continue;
@@ -3316,12 +3309,8 @@ export class ModelHubComponent implements Component {
 				value = theme.fg("dim", "—");
 			}
 
-			// Quick-cycle membership badge (`⟳ 2` = second stop of the ctrl+p cycle).
-			const cycleIndex = cycleOrder.indexOf(role);
-			const cycleStyled = cycleIndex >= 0 ? theme.fg("accent", `${theme.icon.loop} ${cycleIndex + 1}`) : "";
-
 			let line = ` ${cursor} ${dot} ${tagStyled}  ${value}`;
-			const right = [levelStyled, cycleStyled].filter(part => part.length > 0).join("  ");
+			const right = levelStyled;
 			const rightWidth = visibleWidth(right);
 			const lineWidth = visibleWidth(line);
 			if (rightWidth > 0 && lineWidth + rightWidth + 2 <= width) {
@@ -3341,28 +3330,7 @@ export class ModelHubComponent implements Component {
 			lines.push(truncateToWidth(theme.fg("dim", `   ${parts.join("   ")}`), width));
 		}
 
-		// Live preview of the quick-switch cycle, rendered with the exact
-		// segment track the ctrl+p status uses; the selected role's chip fills.
-		while (lines.length < rows - 1) lines.push("");
-		if (rows >= 2) {
-			const cycleKey = editorKey("app.model.cycleForward") || formatKeyHint("ctrl+p");
-			if (cycleOrder.length > 0) {
-				const selectedRow = this.#rolesRows[this.#roleIndex];
-				const selectedRole =
-					selectedRow && (selectedRow.kind === "role" || selectedRow.kind === "fallback") ? selectedRow.role : "";
-				const activeIndex = cycleOrder.indexOf(selectedRole);
-				const track = renderSegmentTrack(
-					cycleOrder.map(role => ({ label: role })),
-					activeIndex,
-				);
-				lines[rows - 1] = truncateToWidth(`  ${theme.fg("dim", `${cycleKey} cycle:`)} ${track}`, width);
-			} else {
-				lines[rows - 1] = truncateToWidth(
-					theme.fg("dim", `  ${cycleKey} cycle is empty — press ${formatKeyHint("c")} on a role to add it`),
-					width,
-				);
-			}
-		}
+		while (lines.length < rows) lines.push("");
 		return lines;
 	}
 
@@ -3462,7 +3430,7 @@ export class ModelHubComponent implements Component {
 				this.#callbacks.onCompactionPointChange && this.#roleRowModel()
 					? ` · ${formatKeyHint("k")} compaction limit`
 					: "";
-			const compactor = this.#compactionSubject(row) ? ` · ${formatKeyHint("m")} compactor` : "";
+			const compactor = this.#compactionSubject(row) ? ` · ${formatKeyHint("c")} compactor` : "";
 			if (row?.kind === "childRole") {
 				const pinned = this.#childRolePinned(row.role, row.parent);
 				const removable = this.#childRoleRemovable(row.parent);
@@ -3472,7 +3440,10 @@ export class ModelHubComponent implements Component {
 						: "";
 				const remove = removable && !pinned ? ` · ${formatKeyHint("x")} remove` : "";
 				const add = this.#childTemplates(row.parent).length > 0 ? ` · ${formatKeyHint("a")} add` : "";
-				return `${upDown} rows · ${enter} assign${inherit}${remove}${add} · ${left} providers`;
+				const fallback = ` · ${formatKeyHint("f")} fallback`;
+				const info = this.#rolesInfoRole(row) ? ` · ${formatKeyHint("i")} info` : "";
+				const edit = this.#childRoleEditable(row.role, row.parent) ? ` · ${formatKeyHint("e")} edit` : "";
+				return `${upDown} rows · ${enter} assign${inherit}${remove}${add}${fallback}${info}${edit} · ${left} providers`;
 			}
 			const infoHint = this.#rolesInfoRole(row) ? ` · ${formatKeyHint("i")} info` : "";
 			if (row?.kind === "compaction") {
@@ -3500,7 +3471,7 @@ export class ModelHubComponent implements Component {
 				row?.kind === "role" && this.#childTemplates(row.role).length > 0 ? ` · ${formatKeyHint("a")} add` : "";
 			const savePreset = this.#callbacks.onSavePreset ? ` · ${formatKeyHint("s")} save preset` : "";
 			const switchPreset = this.#presets().names.length > 0 ? ` · ${formatKeyHints(["p", "shift+p"])} preset` : "";
-			return `${upDown} rows · ${enter} pick · ${formatKeyHint("f")} fallback · ${formatKeyHint("x")} clear${thinking}${addChild}${infoHint}${compaction}${compactor} · ${formatKeyHint("c")} cycle${this.#reorderFooterHint(row)} · ${formatKeyHints(["shift+up", "shift+down"])} cycle order · ${formatKeyHint("n")} new${savePreset}${switchPreset}`;
+			return `${upDown} rows · ${enter} pick · ${formatKeyHint("f")} fallback · ${formatKeyHint("x")} clear${thinking}${addChild}${infoHint}${compaction}${compactor}${this.#reorderFooterHint(row)} · ${formatKeyHint("n")} new${savePreset}${switchPreset}`;
 		}
 		if (entry.kind === "provider" && entry.locked) {
 			return entry.oauth
@@ -3804,8 +3775,7 @@ export class ModelHubComponent implements Component {
 			],
 			"roleTabsRow",
 		);
-		const cycleOrder = this.#cycleOrder();
-		const items = this.#rolesRows.map((rowDef, index) => this.#describeRolesRow(rowDef, index, cycleOrder));
+		const items = this.#rolesRows.map((rowDef, index) => this.#describeRolesRow(rowDef, index));
 		const selectedRow = this.#rolesRows[this.#roleIndex];
 		const list = node(
 			"list",
@@ -3819,14 +3789,14 @@ export class ModelHubComponent implements Component {
 			items,
 			"roles",
 		);
-		const infoRole = this.#roleInfoVisibleRole();
-		const info = infoRole ? [this.#describeRoleInfo(infoRole)] : [];
-		return [tabs, list, ...info, this.#describeCycle(cycleOrder)];
+		const infoTarget = this.#roleInfoVisible();
+		const info = infoTarget ? [this.#describeRoleInfo(infoTarget)] : [];
+		return [tabs, list, ...info];
 	}
 
 	/** Native info panel: the classic block's facts as text nodes. */
-	#describeRoleInfo(role: string): NativeNode {
-		const facts = this.#roleInfoFacts(role);
+	#describeRoleInfo(target: RoleInfoTarget): NativeNode {
+		const facts = this.#roleInfoFacts(target);
 		return node(
 			"col",
 			{ gap: "xs" },
@@ -3839,7 +3809,7 @@ export class ModelHubComponent implements Component {
 		);
 	}
 
-	#describeRolesRow(rowDef: RolesRow, index: number, cycleOrder: readonly string[]): NativeNode {
+	#describeRolesRow(rowDef: RolesRow, index: number): NativeNode {
 		const key = rolesRowKey(rowDef, index);
 		switch (rowDef.kind) {
 			case "separator":
@@ -3864,7 +3834,12 @@ export class ModelHubComponent implements Component {
 				);
 			}
 			case "fallback":
-				return node("item", { label: [span("  ↳ ", "dim"), span(rowDef.selector, "muted")] }, undefined, key);
+				return node(
+					"item",
+					{ label: [span("  ↳ ", "dim"), span("fallback: ", "dim"), span(rowDef.selector, "muted")] },
+					undefined,
+					key,
+				);
 			case "compaction":
 				return node(
 					"item",
@@ -3916,44 +3891,7 @@ export class ModelHubComponent implements Component {
 				? [span(`auto → ${assignment.model.provider}/${assignment.model.id}`, "dim")]
 				: [span("—", "dim")];
 		}
-		// Quick-cycle membership badge (`⟳ 2` = second stop of the ctrl+p cycle).
-		const cycleIndex = cycleOrder.indexOf(role);
-		if (cycleIndex >= 0) {
-			if (value.length > 0) value.push(span("  "));
-			value.push(span(`${theme.icon.loop} ${cycleIndex + 1}`, "accent"));
-		}
 		return node("item", { label, detail, value: value.length > 0 ? value : undefined }, undefined, key);
-	}
-
-	/** Live preview of the quick-switch cycle; the selected row's role is emphasized. */
-	#describeCycle(cycleOrder: readonly string[]): NativeNode {
-		const [cycleKey] = boundKeys("app.model.cycleForward", ["ctrl+p"]);
-		const keycap: NativeChild[] = cycleKey ? [kbd(cycleKey)] : [];
-		if (cycleOrder.length === 0) {
-			return node(
-				"row",
-				{ gap: "xs", align: "center", wrap: true },
-				[
-					...keycap,
-					text([span("cycle is empty — press ", "dim"), span("c", "key"), span(" on a role to add it", "dim")]),
-				],
-				"cycle",
-			);
-		}
-		const selectedRow = this.#rolesRows[this.#roleIndex];
-		const selectedRole =
-			selectedRow && (selectedRow.kind === "role" || selectedRow.kind === "fallback") ? selectedRow.role : "";
-		const track: TspSpan[] = [];
-		for (const role of cycleOrder) {
-			if (track.length > 0) track.push(span(" › ", "dim"));
-			track.push(span(role, role === selectedRole ? "accent strong" : "muted"));
-		}
-		return node(
-			"row",
-			{ gap: "xs", align: "center", wrap: true },
-			[...keycap, text([span("cycle:", "dim")]), text(track, { wrap: "word" })],
-			"cycle",
-		);
 	}
 
 	#describeLockedView(entry: SidebarEntry): NativeNode {
@@ -4032,7 +3970,7 @@ export class ModelHubComponent implements Component {
 		};
 		if (rolesView) {
 			const row = this.#rolesRows[this.#roleIndex];
-			const infoRole = this.#roleInfoVisibleRole();
+			const infoTarget = this.#roleInfoVisible();
 			const preview = this.#rolePreview(row);
 			return picker(
 				{
@@ -4047,9 +3985,9 @@ export class ModelHubComponent implements Component {
 					items: this.#rolePickerItems(),
 					order: this.#rolePickerOrder(),
 					selected: row && row.kind !== "separator" ? rolesRowKey(row, this.#roleIndex) : null,
-					total: this.#allRolesRowCount(),
+					total: this.#layoutRolesRows("all").filter(row => row.kind !== "separator").length,
 				},
-				infoRole ? [this.#describeRoleInfo(infoRole), ...preview] : preview,
+				infoTarget ? [this.#describeRoleInfo(infoTarget), ...preview] : preview,
 			);
 		}
 		const catalogue = this.#browser.pickerItems(this.#availableItems);
@@ -4316,8 +4254,7 @@ export class ModelHubComponent implements Component {
 						this.#roleThinkingTarget(row.role) ? roleAction("thinking", "Thinking", "t") : undefined,
 						this.#childTemplates(row.role).length > 0 ? roleAction("addChild", "Add child", "a") : undefined,
 						compaction,
-						this.#compactionSubject(row) ? roleAction("compactor", "Compaction model", "m") : undefined,
-						roleAction("cycle", this.#cycleOrder().includes(row.role) ? "Leave cycle" : "Add to cycle", "c"),
+						this.#compactionSubject(row) ? roleAction("compactor", "Compaction model", "c") : undefined,
 						roleAction("new", "New role", "n"),
 						this.#callbacks.onSavePreset ? roleAction("save", "Save preset", "s") : undefined,
 						this.#presets().names.length > 0 ? roleAction("nextPreset", "Next preset", "p") : undefined,
@@ -4334,7 +4271,7 @@ export class ModelHubComponent implements Component {
 							? roleAction("thinking", "Thinking", "t")
 							: undefined,
 						compaction,
-						this.#compactionSubject(row) ? roleAction("compactor", "Compaction model", "m") : undefined,
+						this.#compactionSubject(row) ? roleAction("compactor", "Compaction model", "c") : undefined,
 						raise ? roleAction("raise", raise === "promote" ? "Promote" : "Raise", "f1") : undefined,
 						lower ? roleAction("lower", "Lower", "f2") : undefined,
 					);
@@ -4357,6 +4294,9 @@ export class ModelHubComponent implements Component {
 					if (this.#childTemplates(row.parent).length > 0) {
 						actions.push(roleAction("addChild", "Add child", "a"));
 					}
+					actions.push(roleAction("fallback", "Add fallback", "f"));
+					if (this.#rolesInfoRole(row)) actions.push(roleAction("info", "Info", "i"));
+					if (this.#childRoleEditable(row.role, row.parent)) actions.push(roleAction("edit", "Edit", "e"));
 					break;
 				}
 				case "chainKey":
@@ -4457,12 +4397,10 @@ export class ModelHubComponent implements Component {
 		};
 	}
 
-	/** Roles-view rows as picker items; rebuilt only when the rows, roles or cycle change. */
+	/** Roles-view rows as picker items; rebuilt only when the rows or roles change. */
 	#rolePickerItems(): readonly TspPickerItem[] {
-		const cycleOrder = this.#cycleOrder();
-		const cycle = cycleOrder.join("\0");
 		const memo = this.#pickerRoleItems;
-		if (memo?.rows === this.#rolesRows && memo.roles === this.#roles && memo.cycle === cycle) return memo.items;
+		if (memo?.rows === this.#rolesRows && memo.roles === this.#roles) return memo.items;
 		const items: TspPickerItem[] = [];
 		this.#rolesRows.forEach((row, index) => {
 			const id = rolesRowKey(row, index);
@@ -4479,7 +4417,7 @@ export class ModelHubComponent implements Component {
 					items.push({ id, label: row.role, mono: true, icon: "git-branch", detail: "fallback chain" });
 					return;
 				case "fallback":
-					items.push({ id, label: row.selector, mono: true, depth: 1, detail: `fallback ${row.chainIndex + 1}` });
+					items.push({ id, label: `fallback: ${row.selector}`, mono: true, depth: 1, detail: `fallback ${row.chainIndex + 1}` });
 					return;
 				case "compaction":
 					items.push({ id, label: row.compactor ?? "(itself)", mono: true, depth: 1, detail: "compaction" });
@@ -4509,27 +4447,15 @@ export class ModelHubComponent implements Component {
 			} else {
 				facts.model = "—";
 			}
-			const cycleIndex = cycleOrder.indexOf(row.role);
 			items.push({
 				id,
 				label: tag,
 				...(info.name && info.name !== tag ? { detail: info.name } : {}),
 				facts,
 				...(assignment && !assignment.autoSelected ? {} : { tone: "muted" as const }),
-				...(cycleIndex >= 0
-					? {
-							badges: [
-								{
-									text: `cycle ${cycleIndex + 1}`,
-									tone: "accent" as const,
-									title: `Stop ${cycleIndex + 1} of the quick-switch cycle`,
-								},
-							],
-						}
-					: {}),
 			});
 		});
-		this.#pickerRoleItems = { rows: this.#rolesRows, roles: this.#roles, cycle, items };
+		this.#pickerRoleItems = { rows: this.#rolesRows, roles: this.#roles, items };
 		return items;
 	}
 
@@ -4925,7 +4851,7 @@ export class ModelHubComponent implements Component {
 			const lower = row ? this.#lowerLabel(row) : undefined;
 			const compaction =
 				this.#callbacks.onCompactionPointChange && this.#roleRowModel() ? keys("compaction limit", "k") : undefined;
-			const compactor = this.#compactionSubject(row) ? keys("compactor", "m") : undefined;
+			const compactor = this.#compactionSubject(row) ? keys("compactor", "c") : undefined;
 			if (row?.kind === "childRole") {
 				const pinned = this.#childRolePinned(row.role, row.parent);
 				const removable = this.#childRoleRemovable(row.parent);
@@ -4935,6 +4861,9 @@ export class ModelHubComponent implements Component {
 					(!removable || pinned) && this.#roles[row.parent]?.model ? keys(`use ${row.parent}`, "x") : undefined,
 					removable && !pinned ? keys("remove", "x") : undefined,
 					this.#childTemplates(row.parent).length > 0 ? keys("add", "a") : undefined,
+					keys("fallback", "f"),
+					this.#rolesInfoRole(row) ? keys("info", "i") : undefined,
+					this.#childRoleEditable(row.role, row.parent) ? keys("edit", "e") : undefined,
 					keys("providers", "left"),
 				];
 			}
@@ -4983,9 +4912,7 @@ export class ModelHubComponent implements Component {
 				row?.kind === "role" && this.#childTemplates(row.role).length > 0 ? keys("add", "a") : undefined,
 				compaction,
 				compactor,
-				keys("cycle", "c"),
 				lower ? keys(lower, "f2") : undefined,
-				keys("cycle order", "shift+up", "shift+down"),
 				keys("new", "n"),
 				this.#callbacks.onSavePreset ? keys("save preset", "s") : undefined,
 				this.#presets().names.length > 0 ? keys("preset", "ctrl+left", "ctrl+right", "p", "shift+p") : undefined,

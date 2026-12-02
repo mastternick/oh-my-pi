@@ -638,7 +638,8 @@ describe("AgentSession prewalk", () => {
 		await created.session.prompt("old task");
 		vi.spyOn(modelRegistry, "hasConfiguredAuth").mockReturnValueOnce(false);
 		await expect(created.session.setModel(created.target)).rejects.toThrow("No API key");
-		expect(await created.session.cycleRoleModels(["smol"])).toBeUndefined();
+		const cycled = await created.session.cycleRoleChain("forward");
+		expect(cycled?.models).toHaveLength(1);
 		expect(await created.session.newSession()).toBe(true);
 		expect(created.session.model?.id).toBe(created.primary.id);
 		expect(created.session.configuredThinkingLevel()).toBe(Effort.High);

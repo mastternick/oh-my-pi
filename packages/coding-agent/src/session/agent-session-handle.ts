@@ -316,11 +316,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	): Promise<void>;
 	/** Model-role cycle for the given role order. */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined;
-	/** Cycle through role models. */
-	cycleRoleModels(
-		roleOrder: readonly string[],
-		direction?: "forward" | "backward",
-	): Promise<RoleModelCycleResult | undefined>;
+	/** Step the active model along its role's chain. */
+	cycleRoleChain(direction?: "forward" | "backward"): Promise<RoleModelCycleResult | undefined>;
 	/** Apply a resolved role model. */
 	applyRoleModel(entry: ResolvedRoleModel): Promise<void>;
 	/** Service tier in effect for `model`. */

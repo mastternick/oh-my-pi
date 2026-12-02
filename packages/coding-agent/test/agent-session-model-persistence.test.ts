@@ -6,6 +6,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import {
 	type CreateAgentSessionResult,
 	createAgentSession,
@@ -105,6 +106,7 @@ describe("AgentSession model persistence", () => {
 		initialModel?: Model<Api>;
 		selectInitialModel?: (availableModels: Model<Api>[]) => Model<Api>;
 		modelRoles?: Record<string, string>;
+		fallbackChains?: Record<string, string[]>;
 		persist?: boolean;
 	}): Promise<{ modelRegistry: ModelRegistry; settings: Settings; session: AgentSession }> {
 		const modelRegistry = sharedModelRegistry;
@@ -132,6 +134,7 @@ describe("AgentSession model persistence", () => {
 				}
 			}
 		}
+		if (options?.fallbackChains) cfgRetryFallbackChains.override(sessionSettings, options.fallbackChains);
 		session = new AgentSession({
 			agent,
 			sessionManager: options?.persist
@@ -226,7 +229,7 @@ describe("AgentSession model persistence", () => {
 		expect(created.settings.getModelRole("default")).toBe(modelValue(nextModel));
 	});
 
-	it("cycles role models without rewriting configured roles", async () => {
+	it("walks the default role's fallback chain without rewriting configured roles", async () => {
 		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
 		const slowModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
 		const defaultRoleValue = modelValue(defaultModel);
@@ -234,22 +237,20 @@ describe("AgentSession model persistence", () => {
 
 		const created = await createSession({
 			initialModel: defaultModel,
-			modelRoles: {
-				default: defaultRoleValue,
-				slow: slowRoleValue,
-			},
+			modelRoles: { default: defaultRoleValue },
+			fallbackChains: { default: [slowRoleValue] },
 		});
 
-		const result = await created.session.cycleRoleModels(["default", "slow"]);
+		const result = await created.session.cycleRoleChain("forward");
 
-		expect(result?.role).toBe("slow");
-		expect(result?.model.id).toBe(slowModel.id);
+		expect(result?.role).toBe("default");
+		expect(result?.models[result.currentIndex]?.model.id).toBe(slowModel.id);
 		expect(created.session.model?.id).toBe(slowModel.id);
 		expect(created.settings.getModelRole("default")).toBe(defaultRoleValue);
-		expect(created.settings.getModelRole("slow")).toBe(slowRoleValue);
+		expect(created.settings.getModelRole("slow")).toBeUndefined();
 	});
 
-	it("cycles role models backward from the current role", async () => {
+	it("walks the default role's fallback chain backward and wraps", async () => {
 		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
 		const slowModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
 		const defaultRoleValue = modelValue(defaultModel);
@@ -257,20 +258,19 @@ describe("AgentSession model persistence", () => {
 
 		const created = await createSession({
 			initialModel: defaultModel,
-			modelRoles: {
-				default: defaultRoleValue,
-				slow: slowRoleValue,
-			},
+			modelRoles: { default: defaultRoleValue },
+			fallbackChains: { default: [slowRoleValue] },
 		});
 
-		const forward = await created.session.cycleRoleModels(["default", "slow"], "forward");
-		const backward = await created.session.cycleRoleModels(["default", "slow"], "backward");
+		const backward = await created.session.cycleRoleChain("backward");
+		expect(backward?.models[backward.currentIndex]?.model.id).toBe(slowModel.id);
+		expect(created.session.model?.id).toBe(slowModel.id);
 
-		expect(forward?.role).toBe("slow");
-		expect(backward?.role).toBe("default");
+		const wrapped = await created.session.cycleRoleChain("forward");
+		expect(wrapped?.models[wrapped.currentIndex]?.model.id).toBe(defaultModel.id);
 		expect(created.session.model?.id).toBe(defaultModel.id);
 		expect(created.settings.getModelRole("default")).toBe(defaultRoleValue);
-		expect(created.settings.getModelRole("slow")).toBe(slowRoleValue);
+		expect(created.settings.getModelRole("slow")).toBeUndefined();
 	});
 
 	it("cycles available models without persisting the default role", async () => {

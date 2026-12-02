@@ -9,7 +9,6 @@ import type { Settings } from "../config/settings";
 import { describeModelCompactionPoint } from "../session/model-compaction-threshold";
 
 import {
-	cfgCycleOrder,
 	cfgDisabledProviders,
 	cfgModelProviderOrder,
 	cfgModelRoleStorage,
@@ -82,9 +81,6 @@ export function createModelBrowserSource(
 		},
 		get modelRoleStorage() {
 			return cfgModelRoleStorage.get(settings);
-		},
-		get cycleOrder() {
-			return cfgCycleOrder.get(settings);
 		},
 		getModelRole: role => settings.getModelRole(role),
 		getProjectModelRole: role => settings.getProjectModelRole(role),

@@ -302,9 +302,9 @@ export function resolveRoleAssignments(
 /**
  * Role-resolution pool for a `--models`/`enabledModels` scope: the scoped
  * models plus every available non-chat runner (judge, search, image, …). The
- * scope only filters chat models (it feeds Ctrl+P cycling) and runtime role
- * resolution ignores it for other kinds, so displayed role assignments must too.
- * Shared by the /models hub and the session picker.
+ * scope only filters chat models (it feeds initial model selection and the
+ * temporary model picker) and runtime role resolution ignores it for other kinds,
+ * so displayed role assignments must too. Shared by the /models hub and the session picker.
  */
 export function scopedRolePool(scoped: ReadonlyArray<Model>, registry: ModelBrowserRegistry): Model[] {
 	const pool = [...scoped];

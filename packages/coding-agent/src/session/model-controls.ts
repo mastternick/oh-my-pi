@@ -25,7 +25,9 @@ import {
 	getModelMatchPreferences,
 	type ResolvedModelRoleValue,
 	resolveModelRoleValue,
+	resolveRoleChain,
 } from "../config/model-resolver";
+import { DEFAULT_MODEL_ROLE, roleCandidatePool } from "../config/model-roles";
 import { buildServiceTierByFamily } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { containsMagicKeyword } from "@oh-my-pi/pi-tui/prompt/magic-keywords";
@@ -118,6 +120,63 @@ export function resolveRoleModelCycle(
 	if (currentIndex === -1) currentIndex = models.findIndex(entry => modelsAreEqual(entry.model, currentModel));
 	if (currentIndex === -1) currentIndex = 0;
 	return { models, currentIndex };
+}
+
+/** The active role's cycle chain and the index of the active model within it (-1 when absent). */
+interface RoleChainCycle {
+	role: string;
+	models: ResolvedRoleModel[];
+	currentIndex: number;
+}
+
+/**
+ * Chain entries for `role`: the `resolveRoleChain` candidates, each carrying its own thinking suffix.
+ * An unset `default` role starts at the session's current model; catalog candidates follow it.
+ */
+function roleChainEntries(
+	settings: Settings,
+	registry: ModelRegistry,
+	role: string,
+	currentModel: Model,
+): ResolvedRoleModel[] {
+	const entries = resolveRoleChain(role, settings, roleCandidatePool(role, settings, registry)).map(
+		(candidate): ResolvedRoleModel => ({
+			role,
+			model: candidate.model,
+			thinkingLevel: candidate.thinkingLevel,
+			explicitThinkingLevel: candidate.thinkingLevel !== undefined,
+		}),
+	);
+	if (role !== DEFAULT_MODEL_ROLE || settings.getModelRole(DEFAULT_MODEL_ROLE)) return entries;
+	const currentKey = formatModelStringWithRouting(currentModel);
+	return [
+		{ role, model: currentModel, thinkingLevel: undefined, explicitThinkingLevel: false },
+		...entries.filter(entry => formatModelStringWithRouting(entry.model) !== currentKey),
+	];
+}
+
+/**
+ * The chain to cycle: the recorded role while the active model is one of its entries, otherwise `default`.
+ * Entries match by {@link formatModelStringWithRouting}, the same key `resolveRoleChain` dedups on.
+ * The model key intentionally excludes thinking suffixes, so selectors that differ only by effort remain one target.
+ */
+function resolveRoleChainCycle(
+	settings: Settings,
+	registry: ModelRegistry,
+	currentModel: Model,
+	lastRole: string | undefined,
+): RoleChainCycle {
+	const currentKey = formatModelStringWithRouting(currentModel);
+	const cycleFor = (role: string): RoleChainCycle => {
+		const models = roleChainEntries(settings, registry, role, currentModel);
+		const currentIndex = models.findIndex(entry => formatModelStringWithRouting(entry.model) === currentKey);
+		return { role, models, currentIndex };
+	};
+	if (lastRole) {
+		const recorded = cycleFor(lastRole);
+		if (recorded.currentIndex !== -1) return recorded;
+	}
+	return cycleFor(DEFAULT_MODEL_ROLE);
 }
 
 /**
@@ -231,7 +290,7 @@ export class ModelControls {
 		return this.#autoResolvedLevel;
 	}
 
-	/** Models explicitly scoped to the session's cycle command, minus currently disabled providers. */
+	/** Models explicitly scoped for initial/temporary session selection, minus currently disabled providers. */
 	get scopedModels(): ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }> {
 		const disabledProviders = cfgDisabledProviders.get(this.#host.settings);
 		if (disabledProviders.length === 0) return this.#scopedModels;
@@ -239,10 +298,10 @@ export class ModelControls {
 	}
 
 	/**
-	 * Replace the Ctrl+P cycle scope. Startup resolves the scope before background
+	 * Replace the session's scoped `/models` list. Startup resolves the scope before background
 	 * provider discovery runs; the CLI re-pushes the fuller list here once discovery
-	 * completes so a newly-discovered `enabledModels` model joins the cycle and the
-	 * scoped `/models` picker (issue #9220).
+	 * completes so a newly-discovered `enabledModels` model joins the scoped `/models`
+	 * picker (issue #9220).
 	 */
 	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>): void {
 		this.#scopedModels = scopedModels;
@@ -431,24 +490,41 @@ export class ModelControls {
 	}
 
 	/**
-	 * Cycle through configured role models in a fixed order.
-	 * Skips missing roles and changes only the active session model.
-	 * @param roleOrder - Order of roles to cycle through (e.g., ["slow", "default", "smol"])
+	 * Step the active model along its role's chain (primary, then `retry.fallbackChains[role]`) with wrap.
+	 * Session-only: nothing is persisted, and a suffixed candidate carries its own thinking level.
+	 * Returns the walked chain even when it holds one entry, so callers can report "no fallbacks".
 	 * @param direction - "forward" (default) or "backward"
 	 */
-	async cycleRoleModels(
-		roleOrder: readonly string[],
-		direction: "forward" | "backward" = "forward",
-	): Promise<RoleModelCycleResult | undefined> {
-		const cycle = this.getRoleModelCycle(roleOrder);
-		if (!cycle || cycle.models.length <= 1) return undefined;
+	async cycleRoleChain(direction: "forward" | "backward" = "forward"): Promise<RoleModelCycleResult | undefined> {
+		if (!this.#model) return undefined;
+		const cycle = resolveRoleChainCycle(
+			this.#host.settings,
+			this.#host.modelRegistry,
+			this.#model,
+			this.#host.sessionManager.getLastModelChangeRole(),
+		);
+		const count = cycle.models.length;
+		if (count <= 1) return { ...cycle, thinkingLevel: this.thinkingLevel };
 
 		const step = direction === "backward" ? -1 : 1;
-		const next = cycle.models[(cycle.currentIndex + step + cycle.models.length) % cycle.models.length];
-
-		await this.applyRoleModel(next);
-
-		return { model: next.model, thinkingLevel: this.thinkingLevel, role: next.role };
+		let next =
+			cycle.currentIndex === -1
+				? direction === "backward"
+					? count - 1
+					: 0
+				: (cycle.currentIndex + step + count) % count;
+		const attempts = cycle.currentIndex === -1 ? count : count - 1;
+		let lastError: unknown;
+		for (let attempt = 0; attempt < attempts; attempt++) {
+			try {
+				await this.applyRoleModel(cycle.models[next]);
+				return { role: cycle.role, models: cycle.models, currentIndex: next, thinkingLevel: this.thinkingLevel };
+			} catch (error) {
+				lastError = error;
+				next = (next + step + count) % count;
+			}
+		}
+		throw lastError;
 	}
 
 	async #getScopedModelsWithApiKey(): Promise<Array<{ model: Model; thinkingLevel?: ThinkingLevel }>> {

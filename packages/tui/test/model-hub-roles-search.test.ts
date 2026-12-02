@@ -46,7 +46,6 @@ const source: ModelHubSource = {
 	fallbackChains: {},
 	compactionModels: {},
 	modelRoleStorage: "global",
-	cycleOrder: [],
 	getProjectModelRole: () => undefined,
 	getGlobalModelRole: () => undefined,
 	getModelRoleSource: () => "default",

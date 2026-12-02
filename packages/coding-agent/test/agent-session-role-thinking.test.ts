@@ -18,7 +18,7 @@ import { AUTO_THINKING, clampAutoThinkingEffort, resolveProvisionalAutoLevel } f
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
-import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgDefaultThinkingLevel, cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 
 describe("AgentSession role model thinking behavior", () => {
 	let tempDir: TempDir;
@@ -63,6 +63,7 @@ describe("AgentSession role model thinking behavior", () => {
 		initialModelId: string;
 		initialThinkingLevel: Effort;
 		modelRoles: Record<string, string>;
+		fallbackChains?: Record<string, string[]>;
 		runtimeApiKeys?: Record<string, string>;
 	}) {
 		const model = getAnthropicModelOrThrow(options.initialModelId);
@@ -85,6 +86,7 @@ describe("AgentSession role model thinking behavior", () => {
 		for (const [role, modelRoleValue] of Object.entries(options.modelRoles)) {
 			sessionSettings.setModelRole(role, modelRoleValue);
 		}
+		if (options.fallbackChains) cfgRetryFallbackChains.override(sessionSettings, options.fallbackChains);
 		session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(),
@@ -93,90 +95,79 @@ describe("AgentSession role model thinking behavior", () => {
 		});
 	}
 
-	it("re-applies explicit role thinking each time that role is selected", async () => {
+	it("re-applies explicit fallback thinking each time that entry is walked", async () => {
 		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
 		const slowModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
 
 		await createSession({
 			initialModelId: defaultModel.id,
 			initialThinkingLevel: Effort.High,
-			modelRoles: {
-				default: `${defaultModel.provider}/${defaultModel.id}`,
-				slow: `${slowModel.provider}/${slowModel.id}:off`,
-			},
+			modelRoles: { default: `${defaultModel.provider}/${defaultModel.id}` },
+			fallbackChains: { default: [`${slowModel.provider}/${slowModel.id}:off`] },
 		});
 
-		const firstSwitch = await session.cycleRoleModels(["default", "slow"]);
-		expect(firstSwitch?.role).toBe("slow");
-		expect(firstSwitch?.model.id).toBe(slowModel.id);
+		const firstSwitch = await session.cycleRoleChain("forward");
+		expect(firstSwitch?.models[firstSwitch.currentIndex]?.model.id).toBe(slowModel.id);
 		expect(firstSwitch?.thinkingLevel).toBe("off");
 		expect(session.thinkingLevel).toBe("off");
 
 		session.setThinkingLevel(Effort.High);
 		expect(session.thinkingLevel).toBe(Effort.High);
 
-		const secondSwitch = await session.cycleRoleModels(["default", "slow"]);
-		expect(secondSwitch?.role).toBe("default");
-		expect(secondSwitch?.model.id).toBe(defaultModel.id);
+		const secondSwitch = await session.cycleRoleChain("forward");
+		expect(secondSwitch?.models[secondSwitch.currentIndex]?.model.id).toBe(defaultModel.id);
 		expect(session.thinkingLevel).toBe(Effort.High);
 
-		const thirdSwitch = await session.cycleRoleModels(["default", "slow"]);
-		expect(thirdSwitch?.role).toBe("slow");
-		expect(thirdSwitch?.model.id).toBe(slowModel.id);
+		const thirdSwitch = await session.cycleRoleChain("forward");
+		expect(thirdSwitch?.models[thirdSwitch.currentIndex]?.model.id).toBe(slowModel.id);
 		expect(thirdSwitch?.thinkingLevel).toBe("off");
 		expect(session.thinkingLevel).toBe("off");
 	});
 
-	it("activates auto thinking when cycling into a role whose value carries an explicit :auto suffix", async () => {
+	it("activates auto thinking when walking into a fallback whose value carries an explicit :auto suffix", async () => {
 		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
 		const smolModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
 
 		await createSession({
 			initialModelId: defaultModel.id,
 			initialThinkingLevel: Effort.High,
-			modelRoles: {
-				default: `${defaultModel.provider}/${defaultModel.id}`,
-				smol: `${smolModel.provider}/${smolModel.id}:auto`,
-			},
+			modelRoles: { default: `${defaultModel.provider}/${defaultModel.id}` },
+			fallbackChains: { default: [`${smolModel.provider}/${smolModel.id}:auto`] },
 		});
 
-		const toSmol = await session.cycleRoleModels(["default", "smol"]);
-		expect(toSmol?.role).toBe("smol");
-		expect(toSmol?.model.id).toBe(smolModel.id);
+		const toSmol = await session.cycleRoleChain("forward");
+		expect(toSmol?.models[toSmol.currentIndex]?.model.id).toBe(smolModel.id);
 		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
 	});
 
-	it("preserves current thinking when switching into default/no-suffix role", async () => {
+	it("preserves current thinking when walking onto an entry without a suffix", async () => {
 		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
 		const slowModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
 
 		await createSession({
 			initialModelId: defaultModel.id,
 			initialThinkingLevel: Effort.Low,
-			modelRoles: {
-				default: `${defaultModel.provider}/${defaultModel.id}`,
-				slow: `${slowModel.provider}/${slowModel.id}:high`,
-			},
+			modelRoles: { default: `${defaultModel.provider}/${defaultModel.id}` },
+			fallbackChains: { default: [`${slowModel.provider}/${slowModel.id}:high`] },
 		});
 
-		const toSlow = await session.cycleRoleModels(["default", "slow"]);
-		expect(toSlow?.role).toBe("slow");
+		const toSlow = await session.cycleRoleChain("forward");
+		expect(toSlow?.models[toSlow.currentIndex]?.model.id).toBe(slowModel.id);
 		expect(toSlow?.thinkingLevel).toBe(Effort.High);
 		expect(session.thinkingLevel).toBe(Effort.High);
 
 		// `medium` is supported on both ladders (4-6 dropped `minimal`), so the
-		// selection survives the role switch unclamped.
+		// selection survives the walk unclamped.
 		session.setThinkingLevel(Effort.Medium);
 		expect(session.thinkingLevel).toBe(Effort.Medium);
 
-		const toDefault = await session.cycleRoleModels(["default", "slow"]);
-		expect(toDefault?.role).toBe("default");
-		expect(toDefault?.model.id).toBe(defaultModel.id);
+		const toDefault = await session.cycleRoleChain("forward");
+		expect(toDefault?.models[toDefault.currentIndex]?.model.id).toBe(defaultModel.id);
 		expect(toDefault?.thinkingLevel).toBe(Effort.Medium);
 		expect(session.thinkingLevel).toBe(Effort.Medium);
 	});
 
-	it("applies slow role thinking even when plan shares the same model", async () => {
+	it("applies each walked fallback's own thinking level across a multi-entry chain", async () => {
 		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
 		const smolModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
 		const slowPlanModel = getAnthropicModelOrThrow("claude-opus-4-5");
@@ -184,24 +175,171 @@ describe("AgentSession role model thinking behavior", () => {
 		await createSession({
 			initialModelId: defaultModel.id,
 			initialThinkingLevel: Effort.Medium,
-			modelRoles: {
-				default: `${defaultModel.provider}/${defaultModel.id}`,
-				smol: `${smolModel.provider}/${smolModel.id}:low`,
-				slow: `${slowPlanModel.provider}/${slowPlanModel.id}:high`,
-				plan: `${slowPlanModel.provider}/${slowPlanModel.id}:off`,
+			modelRoles: { default: `${defaultModel.provider}/${defaultModel.id}` },
+			fallbackChains: {
+				default: [
+					`${smolModel.provider}/${smolModel.id}:low`,
+					`${slowPlanModel.provider}/${slowPlanModel.id}:high`,
+				],
 			},
 		});
 
-		const toSmol = await session.cycleRoleModels(["slow", "default", "smol"]);
-		expect(toSmol?.role).toBe("smol");
+		const toSmol = await session.cycleRoleChain("forward");
+		expect(toSmol?.models[toSmol.currentIndex]?.model.id).toBe(smolModel.id);
 		expect(toSmol?.thinkingLevel).toBe(Effort.Low);
 		expect(session.thinkingLevel).toBe(Effort.Low);
 
-		const toSlow = await session.cycleRoleModels(["slow", "default", "smol"]);
-		expect(toSlow?.role).toBe("slow");
-		expect(toSlow?.model.id).toBe(slowPlanModel.id);
+		const toSlow = await session.cycleRoleChain("forward");
+		expect(toSlow?.models[toSlow.currentIndex]?.model.id).toBe(slowPlanModel.id);
 		expect(toSlow?.thinkingLevel).toBe(Effort.High);
 		expect(session.thinkingLevel).toBe(Effort.High);
+	});
+
+	it("walks a three-entry chain forward through both fallbacks and wraps to the primary, without persisting", async () => {
+		const primary = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const fb1 = getAnthropicModelOrThrow("claude-sonnet-4-6");
+		const fb2 = getAnthropicModelOrThrow("claude-opus-4-5");
+
+		await createSession({
+			initialModelId: primary.id,
+			initialThinkingLevel: Effort.High,
+			modelRoles: { default: `${primary.provider}/${primary.id}` },
+			fallbackChains: { default: [`${fb1.provider}/${fb1.id}`, `${fb2.provider}/${fb2.id}`] },
+		});
+
+		const step1 = await session.cycleRoleChain("forward");
+		expect(step1?.models.map(entry => entry.model.id)).toEqual([primary.id, fb1.id, fb2.id]);
+		expect(step1?.models[step1.currentIndex]?.model.id).toBe(fb1.id);
+		expect(session.model?.id).toBe(fb1.id);
+
+		const step2 = await session.cycleRoleChain("forward");
+		expect(step2?.models[step2.currentIndex]?.model.id).toBe(fb2.id);
+		expect(session.model?.id).toBe(fb2.id);
+
+		const step3 = await session.cycleRoleChain("forward");
+		expect(step3?.models[step3.currentIndex]?.model.id).toBe(primary.id);
+		expect(session.model?.id).toBe(primary.id);
+
+		// Session-only: the configured default role is untouched by the walk.
+		expect(sessionSettings.getModelRole("default")).toBe(`${primary.provider}/${primary.id}`);
+	});
+
+	it("walks a three-entry chain backward from the primary to the last fallback", async () => {
+		const primary = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const fb1 = getAnthropicModelOrThrow("claude-sonnet-4-6");
+		const fb2 = getAnthropicModelOrThrow("claude-opus-4-5");
+
+		await createSession({
+			initialModelId: primary.id,
+			initialThinkingLevel: Effort.High,
+			modelRoles: { default: `${primary.provider}/${primary.id}` },
+			fallbackChains: { default: [`${fb1.provider}/${fb1.id}`, `${fb2.provider}/${fb2.id}`] },
+		});
+
+		const step1 = await session.cycleRoleChain("backward");
+		expect(step1?.models[step1.currentIndex]?.model.id).toBe(fb2.id);
+		expect(session.model?.id).toBe(fb2.id);
+
+		const step2 = await session.cycleRoleChain("backward");
+		expect(step2?.models[step2.currentIndex]?.model.id).toBe(fb1.id);
+		expect(session.model?.id).toBe(fb1.id);
+
+		const step3 = await session.cycleRoleChain("backward");
+		expect(step3?.models[step3.currentIndex]?.model.id).toBe(primary.id);
+		expect(session.model?.id).toBe(primary.id);
+	});
+	it("skips failed candidates in direction and lands on the next working fallback", async () => {
+		const primary = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const bad = getAnthropicModelOrThrow("claude-sonnet-4-6");
+		const good = getAnthropicModelOrThrow("claude-opus-4-5");
+
+		await createSession({
+			initialModelId: primary.id,
+			initialThinkingLevel: Effort.High,
+			modelRoles: { default: `${primary.provider}/${primary.id}` },
+			fallbackChains: { default: [`${bad.provider}/${bad.id}`, `${good.provider}/${good.id}`] },
+		});
+		vi.spyOn(modelRegistry, "hasConfiguredAuth").mockImplementation(model => model.id !== bad.id);
+
+		const result = await session.cycleRoleChain("forward");
+
+		expect(result?.models[result.currentIndex]?.model.id).toBe(good.id);
+		expect(session.model?.id).toBe(good.id);
+	});
+
+	it("surfaces the last failed candidate after trying each switch target once", async () => {
+		const primary = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const bad = getAnthropicModelOrThrow("claude-sonnet-4-6");
+		const good = getAnthropicModelOrThrow("claude-opus-4-5");
+
+		await createSession({
+			initialModelId: primary.id,
+			initialThinkingLevel: Effort.High,
+			modelRoles: { default: `${primary.provider}/${primary.id}` },
+			fallbackChains: { default: [`${bad.provider}/${bad.id}`, `${good.provider}/${good.id}`] },
+		});
+		const refreshSpy = vi.spyOn(modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async model => {
+			if (model.id === bad.id) throw new Error("bad candidate failed");
+			if (model.id === good.id) throw new Error("good candidate failed");
+			return model;
+		});
+
+		await expect(session.cycleRoleChain("forward")).rejects.toThrow("good candidate failed");
+		expect(refreshSpy.mock.calls.map(([model]) => model.id)).toEqual([bad.id, good.id]);
+		expect(session.model?.id).toBe(primary.id);
+	});
+
+
+	it("skips chain entries that do not resolve to a model", async () => {
+		const primary = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const fb = getAnthropicModelOrThrow("claude-sonnet-4-6");
+
+		await createSession({
+			initialModelId: primary.id,
+			initialThinkingLevel: Effort.High,
+			modelRoles: { default: `${primary.provider}/${primary.id}` },
+			fallbackChains: {
+				default: [`${primary.provider}/no-such-model-anywhere`, `${fb.provider}/${fb.id}`],
+			},
+		});
+
+		const step1 = await session.cycleRoleChain("forward");
+		expect(step1?.models.map(entry => entry.model.id)).toEqual([primary.id, fb.id]);
+		expect(step1?.models[step1.currentIndex]?.model.id).toBe(fb.id);
+		expect(session.model?.id).toBe(fb.id);
+	});
+
+	it("starts an unconfigured default role from the session's current model", async () => {
+		const current = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const slow = getAnthropicModelOrThrow("claude-sonnet-4-6");
+
+		await createSession({
+			initialModelId: current.id,
+			initialThinkingLevel: Effort.High,
+			modelRoles: {},
+			fallbackChains: { default: [`${slow.provider}/${slow.id}`] },
+		});
+
+		const result = await session.cycleRoleChain("forward");
+		expect(result?.role).toBe("default");
+		expect(result?.models.map(entry => entry.model.id)).toEqual([current.id, slow.id]);
+		expect(result?.currentIndex).toBe(1);
+		expect(session.model?.id).toBe(slow.id);
+		expect(sessionSettings.getModelRole("default")).toBeUndefined();
+	});
+
+	it("reports a one-entry default chain when no fallbacks are configured", async () => {
+		const current = getAnthropicModelOrThrow("claude-sonnet-4-5");
+
+		await createSession({
+			initialModelId: current.id,
+			initialThinkingLevel: Effort.High,
+			modelRoles: {},
+		});
+
+		const result = await session.cycleRoleChain("forward");
+		expect(result?.models.map(entry => entry.model.id)).toEqual([current.id]);
+		expect(session.model?.id).toBe(current.id);
 	});
 
 	it("preserves explicit role thinking when updating default model despite unresolved previous model", async () => {
@@ -864,6 +1002,7 @@ describe("AgentSession role model thinking behavior", () => {
 				default: `${defaultModel.provider}/${defaultModel.id}`,
 				slow: `${slowModel.provider}/${slowModel.id}`,
 			},
+			fallbackChains: { default: [`${slowModel.provider}/${slowModel.id}`] },
 		});
 
 		// Record a model_change for the "slow" role WITHOUT switching the
@@ -886,9 +1025,8 @@ describe("AgentSession role model thinking behavior", () => {
 		// Cycling advances from the ACTIVE model's position: default → slow.
 		// With the stale slot trusted, the cycle would compute slow → default
 		// and "switch" right back onto the model already running.
-		const result = await session.cycleRoleModels(["default", "slow"]);
-		expect(result?.role).toBe("slow");
-		expect(result?.model.id).toBe(slowModel.id);
+		const result = await session.cycleRoleChain("forward");
+		expect(result?.models[result.currentIndex]?.model.id).toBe(slowModel.id);
 		expect(session.model?.id).toBe(slowModel.id);
 	});
 

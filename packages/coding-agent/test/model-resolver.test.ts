@@ -1015,6 +1015,23 @@ describe("role priorities and chains", () => {
 		]);
 		expect(chain.every(candidate => candidate.explicit)).toBe(true);
 	});
+	test("deduplicates thinking variants by routed identity and keeps the first effort", () => {
+		const model = mockModels[0];
+		if (!model) throw new Error("Expected a mock model");
+		const settings = Settings.isolated({
+			modelRoles: { routed: `${model.provider}/${model.id}:low` },
+			"retry.fallbackChains": { routed: [`${model.provider}/${model.id}:high`] },
+		});
+
+		// A role-chain entry is identified by routed model; thinking is metadata on
+		// the first occurrence rather than a separate Ctrl+P target.
+		const chain = resolveRoleChain("routed", settings, [model]);
+
+		expect(chain).toHaveLength(1);
+		expect(formatModelStringWithRouting(chain[0]!.model)).toBe(`${model.provider}/${model.id}`);
+		expect(chain[0]!.thinkingLevel).toBe(Effort.Low);
+	});
+
 
 	test("judge defaults follow the @tiny/@smol/@default roles instead of matching Vertex `@default` ids", () => {
 		const vertex = roleChainModel("google-vertex", "claude-opus-4-8@default");

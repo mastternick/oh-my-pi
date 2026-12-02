@@ -1,6 +1,6 @@
 /**
- * `advisor-*` roles nest under the built-in `advisor` role: the parent keeps its
- * compaction row, children have none, `a` adds from the persona catalog without
+ * `advisor-*` roles nest under the built-in `advisor` role: children render beneath
+ * their parent, carry no compaction sub-row, `a` adds from the persona catalog without
  * filtering duplicates, and `x` is a two-step reset/remove.
  */
 import { beforeAll, describe, expect, test } from "bun:test";
@@ -67,7 +67,6 @@ function createSource(setup: Setup): ModelHubSource {
 		fallbackChains: {},
 		compactionModels: {},
 		modelRoleStorage: "global",
-		cycleOrder: [],
 		getProjectModelRole: () => undefined,
 		getGlobalModelRole: role => setup.roles[role],
 		getModelRoleSource: () => "default",
@@ -216,7 +215,7 @@ describe("advisor roles nest under advisor", () => {
 		templates: TEMPLATES,
 	});
 
-	test("children render beneath advisor; the parent keeps its compaction row and children have none", () => {
+	test("children render beneath advisor; a self-compacting parent shows no compaction row and children have none", () => {
 		const hub = createHub(setup());
 		openRoles(hub.key);
 		const lines = hub.lines();
@@ -229,8 +228,8 @@ describe("advisor roles nest under advisor", () => {
 		expect(criticAt).toBeGreaterThan(coachAt);
 		expect(hub.body()).toContain("critic: (itself)");
 		expect(hub.body()).toContain("coach: openai/gpt-mini");
-		// One compaction row: the advisor parent's own.
-		expect(hub.lines().filter(line => line.includes("compaction:"))).toHaveLength(1);
+		// The parent compacts itself (no compactionModels entry), so no compaction sub-row renders.
+		expect(hub.lines().filter(line => line.includes("compaction:"))).toHaveLength(0);
 		const items = hub.describe().items ?? [];
 		expect(items.filter(item => item.id === "childRole:advisor-critic")).toHaveLength(1);
 		expect(items.some(item => item.id === "role:advisor-critic")).toBe(false);

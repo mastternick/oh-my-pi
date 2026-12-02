@@ -227,7 +227,7 @@ override matching model tags. These fields do not configure the Anthropic Messag
 ### Compaction options
 
 - `compaction.models` (setting, default `{}`) — maps an exact active model selector (`provider/id`) to the model that writes its compaction summaries. Compaction tries the mapped model first, then the session model; an unmapped model compacts with the session model alone. It does not switch the active conversation model. Model presets carry the same map as `compactionModels`. The per-model `compactionModel` field is ignored for compaction.
-- In `/models`, the Roles view lists each role and fallback model with a `↳ compaction:` row: `m` picks the compacting model for it, and `x` on that row restores `(itself)`. Each edit writes its one `compaction.models[provider/id]` entry through the same path as `retry.fallbackChains` edits, and pins it into the current session so `s` saves it as the preset's `compactionModels`. The first edit under a preset without mappings starts from the effective map, so its other mappings carry over.
+- In `/models`, the Roles view lists each role and its fallback models with a `↳ compaction:` row: `c` picks the compacting model for it, and `x` on that row restores `(itself)`. Child roles (`advisor-*`, `mcp-*`) and their fallback rows have no compaction row, so `c` is not offered there. Each edit writes its one `compaction.models[provider/id]` entry through the same path as `retry.fallbackChains` edits, and pins it into the current session so `s` saves it as the preset's `compactionModels`. The first edit under a preset without mappings starts from the effective map, so its other mappings carry over.
 - `remoteCompaction` (provider level or per model) — opts eligible models into provider-native compaction. Supported keys: `enabled`, `api`, `endpoint`, `model`, `v2StreamingEnabled`, `v2Endpoint`, `streamingEndpoint`. Provider-level settings are the baseline; per-model keys override them.
 
 ### Allowed provider/model `api` values
@@ -890,7 +890,7 @@ Related settings:
 
 `modelRoles` stores model selectors such as `provider/modelId`; `enabledModels` and CLI `--models`
 accept exact selectors, globs, and fuzzy matches. The resulting scope restricts chat models only
-(Ctrl+P cycling, the startup model, chat roles in `/model`); judge, search, image, and speech
+(initial model selection and the temporary `/model` picker); judge, search, image, and speech
 models stay available for their roles, so entries naming them are accepted but have no effect.
 
 `enabledModels`, `enabledProviders`, and `disabledProviders` entries may also be scoped to a path prefix:

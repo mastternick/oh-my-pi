@@ -606,8 +606,8 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 			publisher,
 			publisher.session.setModelTemporary(localModel(publisher.session, model), thinkingLevel, options),
 		),
-	cycleRoleModels: async (publisher, roleOrder, direction) =>
-		toWireData(await settle(publisher, publisher.session.cycleRoleModels(roleOrder, direction))),
+	cycleRoleChain: async (publisher, direction) =>
+		toWireData(await settle(publisher, publisher.session.cycleRoleChain(direction))),
 	applyRoleModel: async (publisher, entry) =>
 		settle(
 			publisher,

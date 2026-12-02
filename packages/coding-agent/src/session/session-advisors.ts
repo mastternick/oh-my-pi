@@ -74,6 +74,7 @@ import {
 	resolveAdvisorDeliveryChannel,
 	slugifyAdvisorName,
 } from "../advisor";
+import { advisorChildRole } from "../advisor/personas";
 import { evictStaleToolResults } from "../advisor/tool-result-eviction";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
@@ -326,6 +327,8 @@ interface AdvisorRetryFallbackState {
 interface ActiveAdvisor {
 	name: string;
 	slug: string;
+	/** Child role the model list references (`@advisor-coach, @advisor` → `advisor-coach`); keys its fallback chain. */
+	childRole: string | undefined;
 	agent: Agent;
 	runtime: AdvisorRuntime;
 	adviseTool: AdviseTool;
@@ -409,6 +412,7 @@ interface AdvisorRuntimeDescriptor {
 	config: AdvisorConfig;
 	name: string;
 	slug: string;
+	childRole: string | undefined;
 	model: Model;
 	thinkingLevel: ThinkingLevel;
 	reviewMode: AdvisorReviewMode | undefined;
@@ -1340,10 +1344,12 @@ export class SessionAdvisors {
 			// skipped as paused/no_model. The build loop overwrites this to "running"
 			// without changing insertion order.
 			this.#advisorStatuses.set(slug, { name: config.name, status: "running" });
+			const childRole = advisorChildRole(config);
 			descriptors.push({
 				config,
 				name: config.name,
 				slug,
+				childRole,
 				model,
 				thinkingLevel: advisorThinkingLevel,
 				reviewMode,
@@ -1358,6 +1364,7 @@ export class SessionAdvisors {
 				signature: this.#advisorRuntimeSignature(
 					config,
 					slug,
+					childRole,
 					model,
 					autoThinking ? AUTO_THINKING : advisorThinkingLevel,
 				),
@@ -1369,6 +1376,7 @@ export class SessionAdvisors {
 	#advisorRuntimeSignature(
 		config: AdvisorConfig,
 		slug: string,
+		childRole: string | undefined,
 		model: Model,
 		thinkingLevel: ThinkingLevel | typeof AUTO_THINKING,
 	): string {
@@ -1382,6 +1390,7 @@ export class SessionAdvisors {
 		return [
 			config.name,
 			slug,
+			childRole ?? "",
 			formatModelStringWithRouting(model),
 			thinkingLevel,
 			tools,
@@ -1839,6 +1848,7 @@ export class SessionAdvisors {
 				reviewOwed: carried?.get(slug)?.reviewOwed ?? false,
 				pendingCoveredTurn: 0,
 				retryFallbackPendingSuccess: false,
+				childRole: descriptor.childRole,
 				providerWaitRetries: 0,
 				credentialSwitches: undefined,
 				signature,
@@ -2356,10 +2366,19 @@ export class SessionAdvisors {
 		// active fallback, then the chain the current model owns. Without the
 		// second key an advisor that lands on the last entry of one chain never
 		// reaches that entry's own chain and re-hits the dead model instead.
-		const chainKeys = this.#host.retryFallbackChainKeys(currentSelector, currentModel, {
-			pinnedRole: advisor.retryFallback?.role,
-			roleHint: "advisor",
-		});
+		const pinnedRole = advisor.retryFallback?.role;
+		// The child role's own chain is tried before the shared `advisor` chain.
+		const chainKeys = [
+			...new Set([
+				...(advisor.childRole
+					? this.#host.retryFallbackChainKeys(currentSelector, currentModel, {
+							pinnedRole,
+							roleHint: advisor.childRole,
+						})
+					: []),
+				...this.#host.retryFallbackChainKeys(currentSelector, currentModel, { pinnedRole, roleHint: "advisor" }),
+			]),
+		];
 		if (
 			!chainKeys.some(role => this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel).length > 0)
 		) {

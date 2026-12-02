@@ -116,6 +116,81 @@ export class AdvisorRosterError extends Error {
 	}
 }
 
+/** Stable prefix of {@link AdvisorRosterUnavailableError} messages; turn recovery matches it to keep the stop non-retryable. */
+export const ADVISOR_ROSTER_UNAVAILABLE_PREFIX = "advisor roster unavailable at ";
+/** Raised when every judge candidate failed; the boundary decides whether the task stops. */
+export class AdvisorRosterUnavailableError extends Error {
+	readonly boundary: AdvisorRosterBoundary;
+	readonly reasons: readonly string[];
+	constructor(boundary: AdvisorRosterBoundary, reasons: readonly string[]) {
+		super(`${ADVISOR_ROSTER_UNAVAILABLE_PREFIX}${boundary}: ${reasons.join("; ") || "no judge candidate"}`);
+		this.name = "AdvisorRosterUnavailableError";
+		this.boundary = boundary;
+		this.reasons = reasons;
+	}
+}
+
+/** Identical failure signatures inside this window notify once, process-wide. */
+const NOTIFY_DEDUP_MS = 10 * 60_000;
+const recentNotifications = new Map<string, number>();
+
+export interface AdvisorRosterFailureEvent {
+	boundary: AdvisorRosterBoundary;
+	reasons: readonly string[];
+	sessionId?: string;
+	cwd?: string;
+	at: Date;
+}
+
+/** Plain-text body for the failure notifier: short, provider- and channel-neutral. */
+export function formatAdvisorRosterFailure(event: AdvisorRosterFailureEvent): string {
+	const lines = [
+		"Advisor roster unavailable: every judge candidate failed.",
+		`Session: ${event.sessionId ?? "unknown"}`,
+		`Working directory: ${event.cwd ?? "unknown"}`,
+		`Boundary: ${event.boundary}`,
+		`Time: ${event.at.toISOString()}`,
+		"Failed candidates:",
+		...(event.reasons.length > 0 ? event.reasons.map(reason => `- ${reason}`) : ["- no judge candidate"]),
+	];
+	return `${lines.join("\n")}\n`;
+}
+
+/**
+ * Run the configured failure-notification command with a plain-text body on stdin. An unset command
+ * never spawns. An identical failure signature within 10 minutes is skipped. A 30 s guard kills a hung
+ * command. Never throws.
+ */
+export async function notifyAdvisorRosterUnavailable(
+	argv: readonly string[],
+	event: AdvisorRosterFailureEvent,
+): Promise<void> {
+	if (argv.length === 0) return;
+	const signature = `${event.boundary}\u0000${event.reasons.join("\u0000")}`;
+	const now = event.at.getTime();
+	const last = recentNotifications.get(signature);
+	if (last !== undefined && now - last < NOTIFY_DEDUP_MS) return;
+	recentNotifications.set(signature, now);
+	const NOTIFY_GUARD_MS = 30_000;
+	try {
+		const proc = Bun.spawn([...argv], {
+			stdin: new Blob([formatAdvisorRosterFailure(event)]),
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		const guard = setTimeout(() => proc.kill(), NOTIFY_GUARD_MS);
+		try {
+			await proc.exited;
+		} finally {
+			clearTimeout(guard);
+		}
+	} catch (error) {
+		logger.warn("advisor roster: failure notify command failed", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
 const CADENCE_LABELS = ["none", "turn-1", "turn-2", "turn-3", "agent-end"] as const;
 type CadenceLabel = (typeof CADENCE_LABELS)[number];
 

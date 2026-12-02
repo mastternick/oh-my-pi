@@ -1958,6 +1958,7 @@ describe("advisor roster production judge wiring", () => {
 		made.host.onDecision = onDecision;
 		let attempted: string[] = [];
 		try {
+			attempted = stubWire({ "judge-primary": "hang", "judge-backup": "503" });
 			await new AdvisorRosterCoordinator(made.host).beginTask("task");
 		} finally {
 			vi.restoreAllMocks();

@@ -34,8 +34,6 @@ export function createAdvisorInstructionFiles(
 			const refs = await collectAtImportRefs(text, watchdogPath);
 			for (const ref of refs) {
 				editable.add(ref.path);
-				// `expandAtImports` reads through a process-wide content cache; show what is on disk now.
-				invalidate(ref.path);
 			}
 			return { text: await expandAtImports(text, watchdogPath), refs };
 		},

@@ -85,7 +85,7 @@ function createSource(setup: Setup): ModelHubSource {
 				accepts: () => true,
 				...(childOfAdvisor ? { parent: "advisor" } : {}),
 				...(childOfMcp ? { parent: "mcp" } : {}),
-				...(role === "mcp" || childOfMcp || childOfAdvisor ? { compactionRow: false as const } : {}),
+				...(role === "mcp" || childOfMcp ? { compactionRow: false as const } : {}),
 				...(role === "advisor" ? { removable: true } : {}),
 			};
 		},

@@ -316,11 +316,11 @@ export function getRoleInfo(role: string, settings: Settings): RoleInfo {
 	const configuredTags = cfgModelTags.get(settings);
 	const configured = Object.hasOwn(configuredTags, role) ? configuredTags[role] : undefined;
 	const parent = childRoleParent(role);
-	// Every child hides its compaction sub-row; the `mcp` parent hides its own, while
-	// `advisor` keeps one. Only `advisor` children are removable from the hub.
+	// `mcp` and its `mcp-*` children hide their compaction sub-row; `advisor` and its children keep one.
+	// Only `advisor` children are removable from the hub.
 	const childFields = {
 		...(parent ? { parent } : {}),
-		...(role === "mcp" || parent ? { compactionRow: false as const } : {}),
+		...(role === "mcp" || parent === "mcp" ? { compactionRow: false as const } : {}),
 		...(role === "advisor" ? { removable: true } : {}),
 	};
 

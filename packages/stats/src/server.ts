@@ -50,6 +50,7 @@ import {
 	traceFingerprintForEtag,
 	TracePathError,
 } from "./trace";
+import { getWorkflowStats, parseWorkflowWindow } from "./workflow-aggregator";
 
 const CLIENT_DIR = path.join(import.meta.dir, "client");
 const STATIC_DIR = path.join(import.meta.dir, "..", "dist", "client");
@@ -272,6 +273,12 @@ export async function handleApi(req: Request): Promise<Response> {
 	if (path === "/api/stats/tools") {
 		const stats = await getToolDashboardStats(range);
 		return Response.json(stats);
+	}
+
+	if (path === "/api/stats/workflow") {
+		const window = parseWorkflowWindow(url.searchParams.get("window"));
+		if (window === null) return Response.json({ error: "window must be one of 7d, 30d, 90d" }, { status: 400 });
+		return Response.json(await getWorkflowStats(window));
 	}
 
 	if (path === "/api/stats/provider-windows") {

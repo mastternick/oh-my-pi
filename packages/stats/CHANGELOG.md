@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a read-only Workflow page (`g w`) with its own 7/30/90-day window: total and per-session cost across the main agent, task subagents and advisors; cost by agent type, model and provider; input/output/cache cost split; request, error, context-size, duration and TTFT figures; tool-call counts including `wait`; and snapcompact compaction sizes. Served by `/api/stats/workflow`.
+
 ## [19.0.0] - 2026-11-18
 
 ### Breaking Changes

@@ -19,6 +19,8 @@ import type {
 	SpotlightSessionContext,
 	TimeRange,
 	ToolDashboardStats,
+	WorkflowDashboardStats,
+	WorkflowWindow,
 } from "./types";
 
 const API_BASE = "/api";
@@ -210,6 +212,12 @@ export async function getToolDashboardStats(
 	signal?: AbortSignal,
 ): Promise<ToolDashboardStats> {
 	return fetchJson<ToolDashboardStats>(`${API_BASE}/stats/tools?range=${encodeURIComponent(range)}`, { signal });
+}
+
+export async function getWorkflowStats(window: WorkflowWindow, signal?: AbortSignal): Promise<WorkflowDashboardStats> {
+	return fetchJson<WorkflowDashboardStats>(`${API_BASE}/stats/workflow?window=${encodeURIComponent(window)}`, {
+		signal,
+	});
 }
 
 export async function getProviderDashboardStats(

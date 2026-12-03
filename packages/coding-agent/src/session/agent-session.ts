@@ -3083,7 +3083,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				),
 			onJudgmentPending: () => this.emitNotice("info", "Choosing advisors…", "advisor-roster"),
 			sessionModel: () => this.model,
-			availableModels: () => this.#modelRegistry.getAvailable(),
 			isEnabled: () => this.#advisors.isAdvisorEnabled(),
 			agentDir: () => this.settings.getAgentDir(),
 			getMessages: () => this.agent.state.messages,

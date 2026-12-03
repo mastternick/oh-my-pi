@@ -1,7 +1,7 @@
 /**
  * Roles-view rows: compaction sub-rows show only for a compactor that differs from
  * the row's own model; fallback rows sit directly under their role, before children,
- * and carry a `fallback: ` label; child rows take `f`, and `i`/`e` gated by the
+ * and carry a `fallback <owner>: ` label in a tree under the role; child rows take `f`, and `i`/`e` gated by the
  * host's child-role callbacks.
  */
 import { beforeAll, describe, expect, test } from "bun:test";
@@ -211,9 +211,10 @@ function openRoles(key: (data: string) => void): void {
 	key(ENTER);
 }
 
-function moveCursorTo(hub: HubHarness, needle: string): void {
+function moveCursorTo(hub: HubHarness, needle: string | RegExp): void {
 	for (let i = 0; i < 40; i++) {
-		if (hub.lines().some(l => l.includes(needle) && l.includes(theme.nav.cursor))) return;
+		const onRow = (l: string) => (typeof needle === "string" ? l.includes(needle) : needle.test(l));
+		if (hub.lines().some(l => onRow(l) && l.includes(theme.nav.cursor))) return;
 		hub.key(DOWN);
 	}
 	throw new Error(`cursor never reached a row containing "${needle}"`);
@@ -244,7 +245,7 @@ describe("compaction sub-rows show only for a differing compactor", () => {
 		const hub = createHub({ roles: { default: "anthropic/claude-sonnet" }, knownRoleIds: ["default"] });
 		openRoles(hub.key);
 		expect(hub.body()).toContain("default");
-		expect(hub.lines().filter(line => line.includes("compaction:"))).toHaveLength(0);
+		expect(hub.lines().filter(line => line.includes("compaction default:"))).toHaveLength(0);
 	});
 
 	test("a role whose model compacts elsewhere shows exactly one compaction row under it", () => {
@@ -255,7 +256,7 @@ describe("compaction sub-rows show only for a differing compactor", () => {
 		});
 		openRoles(hub.key);
 		const roleAt = hub.lines().findIndex(l => l.includes("default"));
-		const compactionAt = hub.lines().findIndex(l => l.includes("compaction:"));
+		const compactionAt = hub.lines().findIndex(l => l.includes("compaction default:"));
 		expect(compactionAt).toBe(roleAt + 1);
 	});
 
@@ -288,11 +289,11 @@ describe("compaction sub-rows show only for a differing compactor", () => {
 			compactionModels: { "anthropic/claude-sonnet": "openai/gpt-mini" },
 		});
 		openRoles(hub.key);
-		moveCursorTo(hub, "compaction:");
+		moveCursorTo(hub, "compaction default:");
 		hub.key("x");
 		expect(hub.compactionCalls).toEqual(["model:anthropic/claude-sonnet:undefined"]);
 		// The compaction row is gone (self-compacting now); the cursor sits on its role row.
-		expect(hub.lines().filter(line => line.includes("compaction:"))).toHaveLength(0);
+		expect(hub.lines().filter(line => line.includes("compaction default:"))).toHaveLength(0);
 		expect(cursorLine(hub)).toContain("default");
 	});
 
@@ -318,9 +319,9 @@ describe("fallback rows sit under their role and carry a label", () => {
 		});
 		openRoles(hub.key);
 		const lines = hub.lines();
-		const advisorAt = lines.findIndex(l => /\badvisor\b/.test(l) && !l.includes("↳"));
-		const fallbackAt = lines.findIndex(l => l.includes("fallback: openai/gpt-mini"));
-		const criticAt = lines.findIndex(l => l.includes("↳") && l.includes("critic:"));
+		const advisorAt = lines.findIndex(l => /\badvisor\b/.test(l) && !/[├└]/.test(l));
+		const fallbackAt = lines.findIndex(l => l.includes("fallback advisor: openai/gpt-mini"));
+		const criticAt = lines.findIndex(l => /[├└] critic:/.test(l));
 		expect(advisorAt).toBeGreaterThanOrEqual(0);
 		expect(fallbackAt).toBe(advisorAt + 1);
 		expect(criticAt).toBeGreaterThan(fallbackAt);
@@ -334,8 +335,8 @@ describe("fallback rows sit under their role and carry a label", () => {
 		});
 		openRoles(hub.key);
 		const lines = hub.lines();
-		const criticAt = lines.findIndex(l => l.includes("↳") && l.includes("critic:"));
-		const fallbackAt = lines.findIndex(l => l.includes("fallback: openai/gpt-mini"));
+		const criticAt = lines.findIndex(l => /[├└] critic:/.test(l));
+		const fallbackAt = lines.findIndex(l => l.includes("fallback critic: openai/gpt-mini"));
 		expect(criticAt).toBeGreaterThanOrEqual(0);
 		expect(fallbackAt).toBe(criticAt + 1);
 	});
@@ -347,7 +348,7 @@ describe("fallback rows sit under their role and carry a label", () => {
 			fallbackChains: { "advisor-critic": ["openai/gpt-mini"] },
 		});
 		openRoles(hub.key);
-		moveCursorTo(hub, "fallback: openai/gpt-mini");
+		moveCursorTo(hub, "fallback critic: openai/gpt-mini");
 		expect(footer(hub)).not.toMatch(/compactor/);
 		expect(actionLabels(hub).join(" ")).not.toMatch(/compaction|compactor/i);
 		hub.key("c");
@@ -363,7 +364,7 @@ describe("f and child-row info/edit", () => {
 			knownRoleIds: ["advisor", "advisor-critic"],
 		});
 		openRoles(hub.key);
-		moveCursorTo(hub, "↳ critic:");
+		moveCursorTo(hub, /[├└] critic:/);
 		hub.key("f");
 		hub.key(ENTER);
 		await hub.flush();
@@ -378,7 +379,7 @@ describe("f and child-row info/edit", () => {
 			knownRoleIds: ["advisor", "advisor-critic"],
 		});
 		openRoles(hub.key);
-		moveCursorTo(hub, "↳ critic:");
+		moveCursorTo(hub, /[├└] critic:/);
 		expect(actionLabels(hub)).not.toContain("Info");
 		hub.key("i");
 		expect(hub.body()).not.toContain("Facts for advisor-critic");
@@ -391,7 +392,7 @@ describe("f and child-row info/edit", () => {
 			childInfo: true,
 		});
 		openRoles(hub.key);
-		moveCursorTo(hub, "↳ critic:");
+		moveCursorTo(hub, /[├└] critic:/);
 		expect(actionLabels(hub)).toContain("Info");
 		hub.key("i");
 		expect(hub.body()).toContain("Facts for advisor-critic");
@@ -403,7 +404,7 @@ describe("f and child-row info/edit", () => {
 			knownRoleIds: ["advisor", "advisor-critic"],
 		});
 		openRoles(without.key);
-		moveCursorTo(without, "↳ critic:");
+		moveCursorTo(without, /[├└] critic:/);
 		expect(actionLabels(without)).not.toContain("Edit");
 		without.key("e");
 		expect(without.childEdits).toEqual([]);
@@ -415,7 +416,7 @@ describe("f and child-row info/edit", () => {
 			childEdit: true,
 		});
 		openRoles(withEdit.key);
-		moveCursorTo(withEdit, "↳ critic:");
+		moveCursorTo(withEdit, /[├└] critic:/);
 		expect(actionLabels(withEdit)).toContain("Edit");
 		withEdit.key("e");
 		expect(withEdit.childEdits).toEqual(["advisor-critic:advisor"]);
@@ -449,7 +450,7 @@ describe("Tern/native key hints for child rows", () => {
 			childEdit: true,
 		});
 		openRoles(hub.key);
-		moveCursorTo(hub, "↳ critic:");
+		moveCursorTo(hub, /[├└] critic:/);
 		const labels = nativeHintLabels(hub);
 		expect(labels).toContain("fallback");
 		expect(labels).toContain("info");
@@ -463,10 +464,105 @@ describe("Tern/native key hints for child rows", () => {
 			childEdit: true,
 		});
 		openRoles(hub.key);
-		moveCursorTo(hub, "↳ lifeos:");
+		moveCursorTo(hub, /[├└] lifeos:/);
 		const labels = nativeHintLabels(hub);
 		expect(labels).toContain("fallback");
 		expect(labels).not.toContain("info");
 		expect(labels).not.toContain("edit");
+	});
+});
+
+describe("sub-rows render as a tree labelled with their owner", () => {
+	const treeSetup = (): Setup => ({
+		roles: { advisor: "anthropic/claude-sonnet", "advisor-coach": "@advisor", "advisor-critic": "@advisor" },
+		knownRoleIds: ["advisor", "advisor-coach", "advisor-critic"],
+		fallbackChains: {
+			advisor: ["openai/gpt-mini"],
+			"advisor-coach": ["openai/gpt-mini"],
+			"advisor-critic": ["anthropic/claude-sonnet"],
+		},
+		compactionModels: {
+			"anthropic/claude-sonnet": "openai/gpt-mini",
+			"openai/gpt-mini": "anthropic/claude-sonnet",
+		},
+	});
+
+	/** Main-panel text of a rendered line: the sidebar and the frame's right edge removed. */
+	const mainPanel = (line: string) => line.replace(/^│[^│]*│/, "").replace(/│\s*$/, "").trimEnd();
+
+	/** The seven tree rows beneath the advisor root row, in render order. */
+	function advisorTree(hub: HubHarness): string[] {
+		const lines = hub.lines().map(mainPanel);
+		const rootAt = lines.findIndex(l => /\badvisor\b/.test(l) && !/[├└]/.test(l));
+		expect(rootAt).toBeGreaterThanOrEqual(0);
+		return lines.slice(rootAt + 1, rootAt + 8);
+	}
+
+	const EXPECTED = [
+		/^\s+├ compaction advisor: openai\/gpt-mini$/,
+		/^\s+├ fallback advisor: openai\/gpt-mini$/,
+		/^\s+├ compaction fallback advisor: anthropic\/claude-sonnet$/,
+		/^\s+├ coach: \(itself\)$/,
+		/^\s+│ └ fallback coach: openai\/gpt-mini$/,
+		/^\s+└ critic: \(itself\)$/,
+		/^\s+ {2}└ fallback critic: anthropic\/claude-sonnet$/,
+	];
+
+	test("ANSI: owner-labelled glyph tree with the last sibling closed by └ and grandchildren one level deeper", () => {
+		const hub = createHub(treeSetup());
+		openRoles(hub.key);
+		const rows = advisorTree(hub);
+		EXPECTED.forEach((pattern, i) => {
+			expect(rows[i]).toMatch(pattern);
+		});
+		// Children sit one glyph column right of the root's own sub-rows; their fallbacks two more.
+		const column = (line: string | undefined) => (line ?? "").search(/[├└│]/);
+		expect(column(rows[3])).toBe(column(rows[0]));
+		expect(rows[4]?.indexOf("└")).toBe(column(rows[0]) + 2);
+		expect(rows[6]?.indexOf("└")).toBe(column(rows[0]) + 2);
+	});
+
+	test("ANSI: every row is clamped to a narrow width", () => {
+		const hub = createHub(treeSetup());
+		openRoles(hub.key);
+		for (const line of hub.body(36).split("\n")) expect([...line].length).toBeLessThanOrEqual(36);
+	});
+
+	test("Tern/native: the same labels and glyphs, in the same order", () => {
+		const hub = createHub(treeSetup());
+		openRoles(hub.key);
+		const labels = nodes(hub.describeNative())
+			.filter(n => n.k === "item")
+			.map(n =>
+				((n.p as { label?: { t: string }[] } | undefined)?.label ?? [])
+					.map(span => span.t)
+					.join("")
+					.trim(),
+			);
+		const rootAt = labels.findIndex(l => l === `${theme.status.enabled} advisor`);
+		expect(rootAt).toBeGreaterThanOrEqual(0);
+		expect(labels.slice(rootAt + 1, rootAt + 8)).toEqual([
+			"├ compaction advisor: openai/gpt-mini",
+			"├ fallback advisor: openai/gpt-mini",
+			"├ compaction fallback advisor: anthropic/claude-sonnet",
+			"├ coach: (itself)",
+			"│ └ fallback coach: openai/gpt-mini",
+			"└ critic: (itself)",
+			"└ fallback critic: anthropic/claude-sonnet",
+		]);
+	});
+
+	test("actions keep working on tree rows: f on a child and x on a compaction row", () => {
+		const hub = createHub(treeSetup());
+		openRoles(hub.key);
+		moveCursorTo(hub, /├ compaction advisor:/);
+		hub.key("x");
+		expect(hub.compactionCalls).toEqual(["model:anthropic/claude-sonnet:undefined"]);
+		moveCursorTo(hub, "compaction fallback advisor:");
+		hub.key("x");
+		expect(hub.compactionCalls).toEqual([
+			"model:anthropic/claude-sonnet:undefined",
+			"model:openai/gpt-mini:undefined",
+		]);
 	});
 });

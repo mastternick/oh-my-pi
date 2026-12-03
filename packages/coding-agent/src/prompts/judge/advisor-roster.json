@@ -9,12 +9,8 @@
 			"agent-end": "Review once at the end of the task as a retrospective."
 		}
 	},
-	"model": {
-		"instructions": "Advisor \"{{label}}\" (slug \"{{slug}}\"): choose a model for this task only, from the session models listed below, or `inherit` to keep the advisor's configured model. The choice is temporary and never persisted.",
-		"criteria": {}
-	},
 	"effort": {
-		"instructions": "Advisor \"{{label}}\" (slug \"{{slug}}\"): choose a reasoning effort for this task only, or `inherit` to keep its configured effort. The effort is appended to the chosen model selector as a thinking suffix.",
+		"instructions": "Advisor \"{{label}}\" (slug \"{{slug}}\"): choose a reasoning effort for this task only, or `inherit` to keep its configured effort. The advisor's model always comes from its preset role and cannot be changed here.",
 		"criteria": {
 			"inherit": "Keep the advisor's configured thinking level.",
 			"low": "Minimal reasoning; quick, mechanical review.",

@@ -1156,3 +1156,102 @@ export interface SessionTrace {
 	tracks: TraceTrack[];
 	summary: TraceSummary;
 }
+
+// ---------------------------------------------------------------------------
+// Workflow efficiency (read-only view over `messages`, `tool_calls`, `snapcompact_compactions`)
+// ---------------------------------------------------------------------------
+
+/** Windows the Workflow page offers, in days. */
+export type WorkflowWindow = "7d" | "30d" | "90d";
+
+/** Cost per billed token class. `total` is the sum of the recorded `cost_total`, which may include priced extras. */
+export interface WorkflowCostSplit {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	total: number;
+}
+
+/** One slice of spend: an agent type, model or provider. */
+export interface WorkflowGroupRow {
+	/** Agent type, model id or provider name, depending on the list. */
+	key: string;
+	/** Set on model rows: the model's provider (a model id can exist under several). */
+	provider?: string;
+	/** Distinct transcripts (`session_file`) that produced requests in the slice. */
+	sessions: number;
+	requests: number;
+	errors: number;
+	cost: number;
+	/** Mean input + cacheRead + cacheWrite tokens per conversation turn; `null` without a measured turn. */
+	meanContextTokens: number | null;
+}
+
+/** One top-level session with everything it spawned (subagent and advisor transcripts are nested under it). */
+export interface WorkflowSessionRow {
+	/** `<project dir>/<session file name>` of the root transcript. */
+	id: string;
+	folder: string;
+	firstTimestamp: number;
+	lastTimestamp: number;
+	requests: number;
+	errors: number;
+	cost: number;
+	mainCost: number;
+	subagentCost: number;
+	advisorCost: number;
+	subagentSessions: number;
+	advisorSessions: number;
+}
+
+export interface WorkflowToolRow {
+	tool: string;
+	calls: number;
+	errors: number;
+}
+
+export interface WorkflowCompactionStats {
+	count: number;
+	meanTokensBefore: number;
+	maxTokensBefore: number;
+	meanTokensAfter: number;
+	/** Share of the context a compaction removed, over all compactions: `1 - sum(after) / sum(before)`. */
+	meanReduction: number | null;
+}
+
+/** `/api/stats/workflow` payload. Every figure derives from rows already in the stats DB. */
+export interface WorkflowDashboardStats {
+	window: WorkflowWindow;
+	/** Window start (inclusive) and end, Unix ms. */
+	since: number;
+	until: number;
+	totals: {
+		cost: number;
+		costSplit: WorkflowCostSplit;
+		requests: number;
+		errors: number;
+		/** Rows with a conversation turn's shape; the rest are side-channel model calls (titles, judges, …). */
+		turns: number;
+		sideChannelRequests: number;
+		sideChannelCost: number;
+		/** Requests whose zero cost is unknown spend, not free usage. */
+		unpricedRequests: number;
+		/** Top-level sessions and every transcript (main, subagent, advisor) that billed in the window. */
+		rootSessions: number;
+		transcripts: number;
+		costPerRootSession: number | null;
+	};
+	/** Context proxy over conversation turns with tokens: input + cacheRead + cacheWrite per request. */
+	context: { measuredTurns: number; meanTokens: number | null; maxTokens: number | null };
+	/** Over conversation turns that recorded the value. */
+	latency: { meanDurationMs: number | null; maxDurationMs: number | null; meanTtftMs: number | null };
+	byAgentType: WorkflowGroupRow[];
+	byModel: WorkflowGroupRow[];
+	byProvider: WorkflowGroupRow[];
+	/** Costliest top-level sessions first. */
+	topSessions: WorkflowSessionRow[];
+	tools: { calls: number; errors: number; waitCalls: number; byTool: WorkflowToolRow[] };
+	/** `null` when no snapcompact compaction landed in the window. */
+	compactions: WorkflowCompactionStats | null;
+}

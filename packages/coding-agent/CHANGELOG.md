@@ -4,6 +4,7 @@
 
 ### Added
 
+- The Session Coach retrospective is guaranteed at the final advisor-roster boundary: when the preset-scoped catalog contains `coach` and the judge did not select it, it is added as an agent-end advisor (interval 1, model as for an `inherit` answer) and counted in the dispatch; every other advisor keeps the judge's choice, so a zero-advisor verdict still suspends the rest, and a catalog without `coach` forces nothing.
 - The `/models` Roles view shows an advisor child's thinking level in the right-hand column instead of a `:level` suffix, and gives each pinned child a `compaction <child>:` row plus `compaction fallback <child>:` rows under its fallbacks (`c` sets the compactor); `mcp` children keep no compaction row.
 - The `/models` Roles sub-rows render as a tree (`├ └ │`) whose labels name their owner: `fallback <role>:`, `compaction <role>:`, `compaction fallback <role>:` and `<child>:`.
 - The advisor roster judge only sees personas with an `advisor-<slug>` role in the effective `modelRoles` (or a manual entry with its own model), and a selected persona's model always comes from its preset role; the per-persona model question was removed.

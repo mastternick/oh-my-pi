@@ -16,6 +16,7 @@ import {
 	SpotlightRoute,
 	ToolsRoute,
 	TracesRoute,
+	WorkflowRoute,
 } from "./routes";
 import { RequestDrawer } from "./ui/RequestDrawer";
 
@@ -61,6 +62,8 @@ function Dashboard() {
 				return <FrustrationRoute active={active} range={range} />;
 			case "projects":
 				return <ProjectsRoute active={active} range={range} />;
+			case "workflow":
+				return <WorkflowRoute active={active} />;
 			case "gain":
 				return <GainRoute active={active} range={range} />;
 			case "spotlight":

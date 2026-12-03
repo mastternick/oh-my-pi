@@ -10,3 +10,4 @@ export * from "./RequestsRoute";
 export * from "./SpotlightRoute";
 export * from "./ToolsRoute";
 export * from "./TracesRoute";
+export * from "./WorkflowRoute";

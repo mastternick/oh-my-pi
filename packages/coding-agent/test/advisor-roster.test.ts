@@ -441,7 +441,11 @@ describe("advisor roster coordinator", () => {
 		expect(boundaries[0]?.skipRuntimeTurnEnd).toBe(true);
 		expect(dispatched).toHaveLength(1);
 
-		const zero = createHost(CATALOG, MANUAL, request => rosterAnswers(request, {}));
+		const zero = createHost(
+			CATALOG.filter(entry => entry.slug !== "coach"),
+			MANUAL,
+			request => rosterAnswers(request, {}),
+		);
 		const zeroCoordinator = new AdvisorRosterCoordinator(zero.host);
 		await zeroCoordinator.beginTask("trivial task");
 		const zeroDispatched: unknown[] = [];
@@ -480,6 +484,57 @@ describe("advisor roster coordinator", () => {
 		expect(judgeCalls.count).toBe(2);
 		await coordinator.prepareFinalRoster([]);
 		expect(judgeCalls.count).toBe(3);
+	});
+
+	describe("mandatory coach at the final boundary", () => {
+		const finalRoster = async (
+			catalog: PersonaCatalogEntry[],
+			cadence: Record<string, string>,
+		): Promise<{ count: number | undefined; last: AppliedRoster }> => {
+			const { host, applied } = createHost(catalog, MANUAL, request =>
+				rosterAnswers(request, boundaryOf(request) === "final" ? cadence : {}),
+			);
+			const coordinator = new AdvisorRosterCoordinator(host);
+			await coordinator.beginTask("task");
+			const count = await coordinator.prepareFinalRoster([]);
+			return { count, last: applied[applied.length - 1]! };
+		};
+
+		it("adds coach with agent-end when the judge selects nothing", async () => {
+			const { count, last } = await finalRoster(CATALOG, {});
+			expect(count).toBe(1);
+			expect(last.explicitEmpty).toBe(false);
+			expect(last.configs).toHaveLength(1);
+			expect(last.configs[0]).toMatchObject({
+				name: "Session coach",
+				reviewMode: "agent-end",
+				reviewInterval: 1,
+				model: "@advisor-coach, @advisor",
+			});
+		});
+
+		it("keeps the judge's critic and appends coach", async () => {
+			const { count, last } = await finalRoster(CATALOG, { critic: "turn-1" });
+			expect(count).toBe(2);
+			expect(last.configs.map(config => config.name)).toEqual(["Constructive critic", "Session coach"]);
+			expect(last.configs.every(config => config.reviewMode === "agent-end" && config.reviewInterval === 1)).toBe(
+				true,
+			);
+		});
+
+		it("leaves a judge-selected coach as a single unchanged selection", async () => {
+			const { count, last } = await finalRoster(CATALOG, { coach: "agent-end" });
+			expect(count).toBe(1);
+			expect(last.configs.map(config => config.name)).toEqual(["Session coach"]);
+		});
+
+		it("forces nothing when coach is not in the catalog", async () => {
+			const noCoach = CATALOG.filter(entry => entry.slug !== "coach");
+			const { count, last } = await finalRoster(noCoach, {});
+			expect(count).toBe(0);
+			expect(last.explicitEmpty).toBe(true);
+			expect(last.configs).toEqual([]);
+		});
 	});
 
 	it("leaves an advisor-started continuation to the normal cadence without judging", async () => {
@@ -1327,7 +1382,7 @@ describe("advisor roster final fallback and merge windows", () => {
 		expect(advisor.calls.length).toBeLessThanOrEqual(1);
 	});
 
-	it("skips the manual retrospective when the final judge is exhausted", async () => {
+	it("runs the manual agent-end retrospective when the final judge is exhausted", async () => {
 		const { advisor } = await setup();
 		const judge = installJudge((request, boundary) => {
 			if (boundary === "task-start") return rosterAnswers(request, { coach: "agent-end" });
@@ -1335,7 +1390,7 @@ describe("advisor roster final fallback and merge windows", () => {
 		});
 		await session!.prompt("do the work");
 		expect(judge.calls()).toBe(2);
-		expect(advisor.calls).toHaveLength(0);
+		expect(advisor.calls).toHaveLength(1);
 		expect(session!.getAdvisorStatusOverview().advisors.map(entry => entry.name)).toEqual([
 			"Constructive critic",
 			"Session coach",
@@ -1744,14 +1799,14 @@ describe("advisor roster exhaustion, retry, and notifier", () => {
 		expect(onUnavailable).toHaveBeenCalledWith(expect.objectContaining({ boundary: "phase" }));
 	});
 
-	it("restores the manual roster at the final boundary with one report and no retrospective", async () => {
+	it("restores the manual roster at the final boundary with one report and leaves its agent-end advisors to run", async () => {
 		const onUnavailable = vi.fn();
 		const { host, applied } = hostWith([phaseEnd, { unavailable: ["native: timeout 1d"] }]);
 		host.onUnavailable = onUnavailable;
 		const coordinator = new AdvisorRosterCoordinator(host);
 		await coordinator.beginTask("task");
 		expect(applied).toHaveLength(1);
-		expect(await coordinator.prepareFinalRoster([])).toBe(0);
+		expect(await coordinator.prepareFinalRoster([])).toBeUndefined();
 		expect(applied).toHaveLength(2);
 		expect(applied[1].configs.map(config => config.name)).toEqual(MANUAL.map(config => config.name));
 		expect(onUnavailable).toHaveBeenCalledTimes(1);

@@ -61,15 +61,13 @@ describe("getRoleInfo", () => {
 
 		expect(getRoleInfo("advisor", settings)).toMatchObject({ removable: true });
 		expect(getRoleInfo("advisor", settings).compactionRow).toBeUndefined();
-		expect(getRoleInfo("advisor-critic", settings)).toMatchObject({ parent: "advisor", compactionRow: false });
+		expect(getRoleInfo("advisor-critic", settings)).toMatchObject({ parent: "advisor" });
+		expect(getRoleInfo("advisor-critic", settings).compactionRow).toBeUndefined();
 		expect(getRoleInfo("advisor-critic", settings).removable).toBeUndefined();
 		// Configured metadata overrides presentation without dropping the tree fields.
 		const configured = Settings.isolated({ modelTags: { "advisor-critic": { name: "Critic", color: "error" } } });
-		expect(getRoleInfo("advisor-critic", configured)).toMatchObject({
-			parent: "advisor",
-			compactionRow: false,
-			name: "Critic",
-		});
+		expect(getRoleInfo("advisor-critic", configured)).toMatchObject({ parent: "advisor", name: "Critic" });
+		expect(getRoleInfo("advisor-critic", configured).compactionRow).toBeUndefined();
 	});
 
 	test("custom metadata overrides presentation without widening model acceptance", () => {

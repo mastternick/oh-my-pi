@@ -286,9 +286,13 @@ describe("mcp roles nest under mcp", () => {
 			knownRoleIds: ["mcp", "mcp-lifeos", "mcp-trello"],
 		});
 		openRoles(hub.key);
-		expect(hub.body()).toContain("trello: openai-codex/gpt-6-luna:auto");
+		const trelloLine = hub.lines().find(line => line.includes("trello: ")) ?? "";
+		expect(trelloLine).toContain("trello: openai-codex/gpt-6-luna");
+		expect(trelloLine).not.toContain("gpt-6-luna:auto");
+		expect(trelloLine).toMatch(/gpt-6-luna\s+.*auto/);
 		const trello = (hub.describe().items ?? []).find(item => item.id === "childRole:mcp-trello");
-		expect(trello?.detail).toBe("openai-codex/gpt-6-luna:auto");
+		expect(trello?.detail).toBe("openai-codex/gpt-6-luna");
+		expect(trello?.facts).toEqual({ thinking: "auto" });
 	});
 
 	test("activating a browser model lists mcp-lifeos in the model browser's role strip", () => {

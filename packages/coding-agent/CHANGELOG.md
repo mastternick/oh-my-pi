@@ -4,6 +4,7 @@
 
 ### Added
 
+- The `/models` Roles view shows an advisor child's thinking level in the right-hand column instead of a `:level` suffix, and gives each pinned child a `compaction <child>:` row plus `compaction fallback <child>:` rows under its fallbacks (`c` sets the compactor); `mcp` children keep no compaction row.
 - The `/models` Roles sub-rows render as a tree (`├ └ │`) whose labels name their owner: `fallback <role>:`, `compaction <role>:`, `compaction fallback <role>:` and `<child>:`.
 - The advisor roster judge only sees personas with an `advisor-<slug>` role in the effective `modelRoles` (or a manual entry with its own model), and a selected persona's model always comes from its preset role; the per-persona model question was removed.
 - Advisors can be selected per task by the typed `judge` role: at task start, at a changed todo phase, and at the final boundary the API resolves a temporary roster from `personas/catalog.yml` with per-advisor temporary model/effort/cadence and an expiry, applies it in memory only (never `WATCHDOG.yml`, `modelRoles`, or the `/model` tree), and restores the complete manual roster when the task or phase ends. A verdict selecting zero advisors suspends the manual entries for that scope; an unavailable or invalid judgment always falls back to the complete manual roster, never to select-none. The final boundary explicitly dispatches one retrospective to each selected `agent-end` advisor instead of relying on the already-evaluated normal cadence.

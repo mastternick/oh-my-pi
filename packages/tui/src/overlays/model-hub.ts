@@ -1136,8 +1136,12 @@ export class ModelHubComponent implements Component {
 				if (compaction) entries.push({ row: compaction, level: 1 });
 				addFallbacks(entries, role, owner, 1);
 				for (const child of this.#childRoleIds(role)) {
-					entries.push({ row: { kind: "childRole", role: child, parent: role, branch: "" }, level: 1 });
-					addFallbacks(entries, child, childRoleName({ role: child, parent: role }), 2);
+					const childRow: RolesRow = { kind: "childRole", role: child, parent: role, branch: "" };
+					const childOwner = childRoleName({ role: child, parent: role });
+					entries.push({ row: childRow, level: 1 });
+					const childCompaction = compactionOf(childRow, childOwner);
+					if (childCompaction) entries.push({ row: childCompaction, level: 2 });
+					addFallbacks(entries, child, childOwner, 2);
 				}
 				flushTree(entries);
 			}
@@ -1529,16 +1533,50 @@ export class ModelHubComponent implements Component {
 		this.#refreshAfterMutation();
 	}
 
-	/** Roles flagged `compactionRow: false` (mcp and its children) have no compaction sub-row or model. */
+	/** Roles flagged `compactionRow: false` (mcp and its `mcp-*` children) have no compaction sub-row or model. */
 	#hasNoCompactionRow(row: RolesRow | undefined): boolean {
-		if (row?.kind !== "role" && row?.kind !== "fallback") return false;
+		if (row?.kind !== "role" && row?.kind !== "fallback" && row?.kind !== "childRole") return false;
 		return this.#settings.getRoleInfo(row.role).compactionRow === false;
+	}
+
+	/**
+	 * A pinned child's own selector split for display: the model without its `:level` suffix, and the thinking level
+	 * it carries (shown in the right-hand column like a role's). Undefined while the child inherits its parent.
+	 */
+	#childRoleSelector(
+		role: string,
+		parent: string,
+	): { model: string; level: ConfiguredThinkingLevel | undefined } | undefined {
+		if (!this.#childRolePinned(role, parent)) return undefined;
+		const raw = this.#settings.getModelRole(role);
+		if (!raw) return undefined;
+		const level = this.#parseFallbackEntry(raw)?.thinkingLevel;
+		const model = level && raw.endsWith(`:${level}`) ? raw.slice(0, -(level.length + 1)) : raw;
+		return { model, level: level ?? this.#roles[role]?.thinkingLevel };
+	}
+
+	/** Model a pinned child runs: its resolved role assignment, else its selector resolved like a fallback entry. */
+	#childRoleModel(role: string, parent: string): Model | undefined {
+		if (!this.#childRolePinned(role, parent)) return undefined;
+		const assigned = this.#roles[role]?.model;
+		if (assigned) return assigned;
+		const raw = this.#settings.getModelRole(role);
+		const parsed = raw ? this.#parseFallbackEntry(raw) : undefined;
+		return parsed ? this.#findFallbackModel(parsed.provider, parsed.id)?.model : undefined;
 	}
 
 	/** Effective role value a child row shows, merged across layers; `(itself)` when unset or inheriting its parent. */
 	#childRoleValue(role: string, parent: string): string {
 		const raw = this.#settings.getModelRole(role);
 		return !raw || raw === `@${parent}` ? "(itself)" : raw;
+	}
+
+	/** Right-hand thinking column text of a row (`glyph label`); empty while the level is inherited or unset. */
+	#thinkingColumnText(level: ConfiguredThinkingLevel | undefined): string {
+		if (level === undefined || level === ThinkingLevel.Inherit) return "";
+		const glyph = thinkingLevelGlyph(level, theme);
+		const label = getConfiguredThinkingLevelMetadata(level).label;
+		return glyph ? `${glyph} ${label}` : label;
 	}
 
 	/** Addable child templates of `parent`; the hub shows `a` only when this is non-empty. */
@@ -2092,6 +2130,7 @@ export class ModelHubComponent implements Component {
 		let model: Model | undefined;
 		if (row?.kind === "role") model = this.#roles[row.role]?.model;
 		else if (row?.kind === "fallback") model = this.#resolveFallbackEntry(row.role, row.chainIndex)?.item.model;
+		else if (row?.kind === "childRole") model = this.#childRoleModel(row.role, row.parent);
 		return model ? `${model.provider}/${model.id}` : undefined;
 	}
 
@@ -2348,6 +2387,7 @@ export class ModelHubComponent implements Component {
 		if (this.#hasNoCompactionRow(row)) return undefined;
 		if (row?.kind === "role") return this.#roles[row.role]?.model;
 		if (row?.kind === "fallback") return this.#resolveFallbackEntry(row.role, row.chainIndex)?.item.model;
+		if (row?.kind === "childRole") return this.#childRoleModel(row.role, row.parent);
 		return undefined;
 	}
 
@@ -3334,9 +3374,16 @@ export class ModelHubComponent implements Component {
 
 			if (rowDef.kind === "childRole") {
 				const branch = theme.fg("dim", `${"".padEnd(tagWidth + 5)}${rowDef.branch}`);
-				const value = this.#childRoleValue(rowDef.role, rowDef.parent);
+				const pinned = this.#childRoleSelector(rowDef.role, rowDef.parent);
+				const value = pinned?.model ?? this.#childRoleValue(rowDef.role, rowDef.parent);
 				const label = theme.fg("dim", `${childRoleName(rowDef)}: ${value}`);
 				let line = ` ${cursor} ${branch} ${label}`;
+				const right = this.#thinkingColumnText(pinned?.level);
+				const rightWidth = visibleWidth(right);
+				const lineWidth = visibleWidth(line);
+				if (rightWidth > 0 && lineWidth + rightWidth + 2 <= width) {
+					line = `${line}${" ".repeat(width - lineWidth - rightWidth - 1)}${theme.fg("dim", right)}`;
+				}
 				line = this.#finishRolesRow(line, width, hovered);
 				lines.push(line);
 				continue;
@@ -3504,7 +3551,7 @@ export class ModelHubComponent implements Component {
 				const fallback = ` · ${formatKeyHint("f")} fallback`;
 				const info = this.#rolesInfoRole(row) ? ` · ${formatKeyHint("i")} info` : "";
 				const edit = this.#childRoleEditable(row.role, row.parent) ? ` · ${formatKeyHint("e")} edit` : "";
-				return `${upDown} rows · ${enter} assign${inherit}${remove}${add}${fallback}${info}${edit} · ${left} providers`;
+				return `${upDown} rows · ${enter} assign${inherit}${remove}${add}${fallback}${info}${edit}${compaction}${compactor} · ${left} providers`;
 			}
 			const infoHint = this.#rolesInfoRole(row) ? ` · ${formatKeyHint("i")} info` : "";
 			if (row?.kind === "compaction") {
@@ -3920,19 +3967,23 @@ export class ModelHubComponent implements Component {
 					undefined,
 					key,
 				);
-			case "childRole":
+			case "childRole": {
+				const pinned = this.#childRoleSelector(rowDef.role, rowDef.parent);
+				const level = this.#thinkingColumnText(pinned?.level);
 				return node(
 					"item",
 					{
 						label: [
 							span(`    ${rowDef.branch} `, "dim"),
 							span(`${childRoleName(rowDef)}: `, "dim"),
-							span(this.#childRoleValue(rowDef.role, rowDef.parent), "dim"),
+							span(pinned?.model ?? this.#childRoleValue(rowDef.role, rowDef.parent), "dim"),
 						],
+						value: level ? [span(level, "dim")] : undefined,
 					},
 					undefined,
 					key,
 				);
+			}
 			case "role":
 				break;
 		}
@@ -4364,6 +4415,10 @@ export class ModelHubComponent implements Component {
 					actions.push(roleAction("fallback", "Add fallback", "f"));
 					if (this.#rolesInfoRole(row)) actions.push(roleAction("info", "Info", "i"));
 					if (this.#childRoleEditable(row.role, row.parent)) actions.push(roleAction("edit", "Edit", "e"));
+					actions.push(
+						compaction,
+						this.#compactionSubject(row) ? roleAction("compactor", "Compaction model", "c") : undefined,
+					);
 					break;
 				}
 				case "chainKey":
@@ -4495,15 +4550,21 @@ export class ModelHubComponent implements Component {
 				case "compaction":
 					items.push({ id, label: row.compactor ?? "(itself)", mono: true, depth: 1, detail: "compaction" });
 					return;
-				case "childRole":
+				case "childRole": {
+					const pinned = this.#childRoleSelector(row.role, row.parent);
+					const level = pinned?.level;
 					items.push({
 						id,
 						label: row.role,
 						mono: true,
 						depth: 1,
-						detail: this.#childRoleValue(row.role, row.parent),
+						detail: pinned?.model ?? this.#childRoleValue(row.role, row.parent),
+						...(level !== undefined && level !== ThinkingLevel.Inherit
+							? { facts: { thinking: getConfiguredThinkingLevelMetadata(level).label } }
+							: {}),
 					});
 					return;
+				}
 				case "role":
 					break;
 			}
@@ -4937,6 +4998,8 @@ export class ModelHubComponent implements Component {
 					keys("fallback", "f"),
 					this.#rolesInfoRole(row) ? keys("info", "i") : undefined,
 					this.#childRoleEditable(row.role, row.parent) ? keys("edit", "e") : undefined,
+					compaction,
+					compactor,
 					keys("providers", "left"),
 				];
 			}

@@ -16,6 +16,7 @@
  * already ingested and can be re-cut without re-ingesting.
  */
 
+import * as path from "node:path";
 import { isJudgmentApi } from "@oh-my-pi/pi-ai";
 
 /** Purpose of the `model_usage` entry carrying the billed usage of a discarded assistant turn. */
@@ -60,4 +61,21 @@ export function sideChannelCategory(purpose: string | null): string | null {
  */
 export function isDecisionModelApi(api: string): boolean {
 	return isJudgmentApi(api);
+}
+
+/** Label of the advisor with no `<slug>` in its transcript name (`__advisor.jsonl`). */
+const DEFAULT_ADVISOR_SLUG = "default";
+const ADVISOR_PREFIX = "__advisor.";
+const ADVISOR_SUFFIX = ".jsonl";
+
+/**
+ * Advisor slug of an advisor transcript from its path: `__advisor.jsonl` is the
+ * `default` advisor, `__advisor.<slug>.jsonl` the one named `<slug>`. Read time
+ * only, like everything above: the slug lives in the stored `session_file`.
+ */
+export function advisorSlug(sessionFile: string): string {
+	const base = path.basename(sessionFile);
+	const named = base.startsWith(ADVISOR_PREFIX) && base.endsWith(ADVISOR_SUFFIX);
+	const slug = named ? base.slice(ADVISOR_PREFIX.length, base.length - ADVISOR_SUFFIX.length) : "";
+	return slug === "" ? DEFAULT_ADVISOR_SLUG : slug;
 }

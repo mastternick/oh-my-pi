@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { $, type Server } from "bun";
 import {
+	getAuxiliaryCostStats,
 	getCostDashboardStats,
 	getDashboardStats,
 	getFolderStats,
@@ -236,6 +237,11 @@ export async function handleApi(req: Request): Promise<Response> {
 
 	if (path === "/api/stats/overview") {
 		const stats = await getOverviewStats(range);
+		return Response.json(stats);
+	}
+
+	if (path === "/api/stats/auxiliary-cost") {
+		const stats = await getAuxiliaryCostStats(range);
 		return Response.json(stats);
 	}
 

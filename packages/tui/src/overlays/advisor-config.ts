@@ -22,6 +22,7 @@ import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	type Component,
 	Input,
+	matchesKey,
 	routeSgrMouseInput,
 	type SelectItem,
 	SelectList,
@@ -31,6 +32,7 @@ import {
 } from "../index";
 import { getSelectListTheme, theme } from "../theme";
 import { sanitizeDisplayWarnings } from "../render/render-utils";
+import { fileHyperlink, fileLinkSpan } from "../render/hyperlink";
 import { formatKeyHint } from "../app-keybindings";
 import { editorKey, editorKeys } from "../chrome/keybinding-hints";
 import { HookEditorComponent } from "./hook-editor";
@@ -144,11 +146,30 @@ export interface AdvisorConfigDeps {
 	browserSource: ModelBrowserSource;
 	defaultToolNames: ReadonlySet<string>;
 	externalEditor?: (text: string) => Promise<string | null>;
+	/** Expand the `@import`s of an instructions string the way the live advisors will read it, against the scope's `WATCHDOG.yml`. */
+	resolveInstructions?: (text: string, scope: AdvisorConfigScope) => Promise<AdvisorResolvedInstructions>;
+	/** Edit a referenced file in the user's editor and save it in place; the new text, or `null` when unchanged or cancelled. */
+	editFile?: (path: string) => Promise<string | null>;
+	/** Whether `editFile` can open an editor; checked before the TUI is suspended. */
+	hasEditor?: () => boolean;
 	scopedModels: ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	availableToolNames: string[];
 	syncBacklog?: AdvisorSyncBacklog;
 	/** Formatted advisor-role model shown on the seeded default row (e.g. "anthropic/claude-..."). */
 	defaultModelLabel?: string;
+}
+
+/** One direct `@import` of an instructions string: the token as written, its absolute path, and whether the file exists. */
+export interface AdvisorInstructionRef {
+	ref: string;
+	path: string;
+	exists: boolean;
+}
+
+/** An instructions string with its `@import`s expanded, plus the files those imports named. */
+export interface AdvisorResolvedInstructions {
+	text: string;
+	refs: AdvisorInstructionRef[];
 }
 
 const PREVIEW_WIDTH = 60;
@@ -295,10 +316,16 @@ type Screen =
 	| "review-mode"
 	| "review-interval"
 	| "sync-backlog"
-	| "instructions";
+	| "instructions"
+	| "refs";
 
 /** Footer key hints per screen for the described overlay (the ANSI footer strings carry the same keys). */
-function screenHints(screen: Screen): (NativeHint | undefined)[] {
+function screenHints(screen: Screen, editRef: boolean): (NativeHint | undefined)[] {
+	const hints = baseScreenHints(screen);
+	return editRef ? [...hints, { keys: ["f"], label: "edit referenced file" }] : hints;
+}
+
+function baseScreenHints(screen: Screen): (NativeHint | undefined)[] {
 	switch (screen) {
 		case "list":
 			return [
@@ -328,6 +355,8 @@ function screenHints(screen: Screen): (NativeHint | undefined)[] {
 				{ keys: [], label: "Done applies (empty = no tools; read/grep/glob = default)" },
 				actionHint("tui.select.cancel", "apply"),
 			];
+		case "refs":
+			return [actionHint("tui.select.confirm", "edit file"), actionHint("tui.select.cancel", "back")];
 		case "instructions":
 			return [];
 	}
@@ -367,7 +396,12 @@ export class AdvisorConfigOverlayComponent implements Component {
 	#active: Component = new SelectList([], 1, getSelectListTheme());
 	#footerHint = "";
 	#previewScroll = 0;
-	#nativeHints: { screen: Screen; node: NativeNode | undefined } | undefined;
+	#nativeHints: { screen: Screen; editRef: boolean; node: NativeNode | undefined } | undefined;
+	/** Resolved `@import` instructions by scope and raw string; dropped whole on scope switch or after a referenced file is edited. */
+	#resolvedValues = new Map<string, AdvisorResolvedInstructions>();
+	#resolving = new Map<string, Promise<AdvisorResolvedInstructions>>();
+	/** Bumped on invalidation so a resolution started before it never repopulates the cache. */
+	#resolveEpoch = 0;
 	#nativePreview: { json: string; node: NativeNode } | undefined;
 	#nativeRoot:
 		| {
@@ -468,7 +502,8 @@ export class AdvisorConfigOverlayComponent implements Component {
 		const leftWidth = geometry.left?.width ?? 0;
 		this.#frameTop.setLines([isSplit ? topBorderSplit(width, title, leftWidth) : topBorder(width, title)]);
 		this.#frameDivider.setLines([isSplit ? dividerSplit(width, leftWidth) : divider(width)]);
-		this.#frameFooter.setLines([row(theme.fg("dim", this.#footerHint), width)]);
+		const editRefHint = this.#canEditRef() ? " · f edit referenced file" : "";
+		this.#frameFooter.setLines([row(theme.fg("dim", `${this.#footerHint}${editRefHint}`), width)]);
 		this.#frameBottom.setLines([bottomBorder(width)]);
 		this.#frame.setHeight(bodyRows + 4);
 		return this.#frame.render(width);
@@ -495,6 +530,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 
 	/** The advisor index a page shows: the detail's, else the roster's highlighted advisor, else the first. */
 	#pageIndex(): number {
+		if (this.#screen === "refs") return this.#refsIndex;
 		if (this.#detailIndex >= 0) return this.#detailIndex;
 		const value = this.#active instanceof SelectList ? (this.#active.getSelectedItem()?.value ?? "") : "";
 		const match = /^advisor:(\d+)$/.exec(value);
@@ -600,6 +636,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 					hint: previewLineOrNone(advisor.instructions),
 					control: { k: "action", label: "Edit…", act: "edit" },
 				},
+				...this.#editRefRows(advisor.instructions),
 				{ id: "delete", label: "Delete this advisor", control: { k: "action", label: "Delete", act: "delete" } },
 			];
 			sections.push({ id: "advisor", title: advisor.name || "Advisor", rows });
@@ -614,6 +651,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 						hint: previewLineOrNone(doc.instructions),
 						control: { k: "action", label: "Edit…", act: "edit" },
 					},
+					...this.#editRefRows(doc.instructions),
 				],
 			});
 		}
@@ -655,7 +693,8 @@ export class AdvisorConfigOverlayComponent implements Component {
 			this.#screen === "review-interval" ||
 			this.#screen === "sync-backlog" ||
 			this.#screen === "tools" ||
-			this.#screen === "instructions";
+			this.#screen === "instructions" ||
+			this.#screen === "refs";
 		const editor = overlay ? this.#prefsEditor() : undefined;
 		const focus =
 			this.#screen === "detail" && this.#active instanceof SelectList
@@ -834,6 +873,10 @@ export class AdvisorConfigOverlayComponent implements Component {
 					});
 					return;
 				}
+				if (event.value === "editRef") {
+					this.#runEditReferenced(index);
+					return;
+				}
 				if (event.value === "shared") this.#showInstructionsEditor(-1);
 				else if (index >= 0 && event.value)
 					this.#onDetailSelect(index, event.act === "delete" ? "delete" : event.value);
@@ -875,7 +918,8 @@ export class AdvisorConfigOverlayComponent implements Component {
 				return;
 			}
 			case "activate":
-				if (event.item === "shared") this.#showInstructionsEditor(-1);
+				if (event.item === "editRef") this.#runEditReferenced(index);
+				else if (event.item === "shared") this.#showInstructionsEditor(-1);
 				else if (index >= 0) this.#onDetailSelect(index, event.item);
 				return;
 			case "select":
@@ -892,9 +936,10 @@ export class AdvisorConfigOverlayComponent implements Component {
 	#describeCard(): NativeNode {
 		const title = `Advisor configuration · ${this.#scope}${this.#dirty ? "  ● unsaved" : ""}`;
 		const preview = this.#screen === "list" ? this.#describePreview() : undefined;
-		if (this.#nativeHints?.screen !== this.#screen) {
-			const hints = screenHints(this.#screen);
-			this.#nativeHints = { screen: this.#screen, node: hints.length > 0 ? hintsRow(hints) : undefined };
+		const editRef = this.#canEditRef();
+		if (this.#nativeHints?.screen !== this.#screen || this.#nativeHints.editRef !== editRef) {
+			const hints = screenHints(this.#screen, editRef);
+			this.#nativeHints = { screen: this.#screen, editRef, node: hints.length > 0 ? hintsRow(hints) : undefined };
 		}
 		const hints = this.#nativeHints.node;
 		const prev = this.#nativeRoot;
@@ -952,10 +997,9 @@ export class AdvisorConfigOverlayComponent implements Component {
 		if (advisor) {
 			children.push(...this.#describeAdvisorPreview(advisor));
 		} else if (value === "shared") {
-			const instructions = this.#doc.instructions?.trim();
 			children.push(
 				text([span("Shared instructions", "strong")]),
-				instructions ? text(instructions, { wrap: "word" }) : text([span("(none)", "muted")]),
+				...this.#instructionNodes(this.#doc.instructions),
 			);
 		} else {
 			const help =
@@ -979,7 +1023,6 @@ export class AdvisorConfigOverlayComponent implements Component {
 
 	#describeAdvisorPreview(advisor: AdvisorConfig): NativeNode[] {
 		const model = advisor.model?.trim() || this.#defaultModelLabel || "advisor role default";
-		const instructions = advisor.instructions?.trim();
 		const out: NativeNode[] = [
 			text([span(advisor.name || "(unnamed)", "strong")]),
 			node("kv", {
@@ -992,7 +1035,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 				],
 			}),
 			text([span("Instructions:", "dim")]),
-			instructions ? text(instructions, { wrap: "word" }) : text([span("(none)", "muted")]),
+			...this.#instructionNodes(advisor.instructions),
 		];
 		const liveStat = this.#cb.getAdvisorStats?.()?.find(s => s.name === (advisor.name || "default"));
 		if (liveStat && (liveStat.status === "running" || liveStat.status === "quota_exhausted")) {
@@ -1031,6 +1074,11 @@ export class AdvisorConfigOverlayComponent implements Component {
 	handleInput(data: string): void {
 		if (data.startsWith("\x1b[<")) {
 			routeSgrMouseInput(data, event => this.#routeMouseEvent(event));
+			return;
+		}
+		if (matchesKey(data, "f") && this.#canEditRef()) {
+			const index = this.#editTargetIndex();
+			if (index !== undefined) this.#runEditReferenced(index);
 			return;
 		}
 		this.#active.handleInput?.(data);
@@ -1102,8 +1150,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 		}
 		if (value === "shared") {
 			const lines = [...warnings, theme.bold("Shared instructions"), ""];
-			const text = this.#doc.instructions?.trim();
-			lines.push(...(text ? wrap(text, bodyWidth) : [theme.fg("muted", "(none)")]));
+			lines.push(...this.#instructionLines(this.#doc.instructions, bodyWidth));
 			return lines.map(line => truncateToWidth(line, bodyWidth));
 		}
 		const help =
@@ -1134,8 +1181,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 			"",
 			theme.fg("dim", "Instructions:"),
 		];
-		const instr = advisor.instructions?.trim();
-		lines.push(...(instr ? wrap(instr, bodyWidth) : [theme.fg("muted", "(none)")]));
+		lines.push(...this.#instructionLines(advisor.instructions, bodyWidth));
 		// Show live usage stats when available from the session.
 		const liveStat = this.#cb.getAdvisorStats?.()?.find(s => s.name === (advisor.name || "default"));
 		if (liveStat && (liveStat.status === "running" || liveStat.status === "quota_exhausted")) {
@@ -1220,7 +1266,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 		return advisor.syncBacklog ?? `${this.#deps.syncBacklog ?? "off"} (inherited)`;
 	}
 
-	#showList(): void {
+	#showList(select?: string): void {
 		this.#detailIndex = -1;
 		this.#ensureRosterVisible();
 		const items: SelectItem[] = this.#doc.advisors.map((advisor, index) => ({
@@ -1249,6 +1295,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 				this.#cb.notify(`Advisor config: ${err instanceof Error ? err.message : String(err)}`);
 			});
 		list.onCancel = () => this.#cb.close();
+		if (select) list.setSelectedValue(select);
 		this.#setScreen(
 			"list",
 			list,
@@ -1276,6 +1323,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 			const doc = await this.#cb.loadDoc(next);
 			this.#doc = doc;
 			this.#scope = next;
+			this.#invalidateResolved();
 			// Surface malformed entries in the file just made active. The host shows
 			// the initial scope's warnings when the overlay opens, so only switches
 			// report here — no double-showing the opening file.
@@ -1652,6 +1700,200 @@ export class AdvisorConfigOverlayComponent implements Component {
 				decorate: item => ({ label: item.value }),
 			},
 		);
+	}
+
+	// ───────────────────────── @import resolution ─────────────────────────
+
+	/** Drop every resolved instructions string (scope switch, or a referenced file just edited). */
+	#invalidateResolved(): void {
+		this.#resolveEpoch++;
+		this.#resolving.clear();
+		this.#resolvedValues.clear();
+	}
+
+	#resolveKey(instructions: string): string {
+		return `${this.#scope}\0${instructions}`;
+	}
+
+	/** Resolve once per instructions string and scope; a result superseded by an invalidation is returned but not cached. */
+	#resolveAsync(instructions: string | undefined): Promise<AdvisorResolvedInstructions | undefined> {
+		const resolve = this.#deps.resolveInstructions;
+		if (!resolve || !instructions?.includes("@")) return Promise.resolve(undefined);
+		const key = this.#resolveKey(instructions);
+		let pending = this.#resolving.get(key);
+		if (!pending) {
+			const epoch = this.#resolveEpoch;
+			pending = resolve(instructions, this.#scope)
+				.catch((): AdvisorResolvedInstructions => ({ text: instructions, refs: [] }))
+				.then(resolved => {
+					if (epoch === this.#resolveEpoch) {
+						this.#resolvedValues.set(key, resolved);
+						this.#cb.requestRender();
+					}
+					return resolved;
+				});
+			this.#resolving.set(key, pending);
+		}
+		return pending;
+	}
+
+	/** The cached resolution for previews; starts it and returns `undefined` until it lands (a render follows). */
+	#resolved(instructions: string | undefined): AdvisorResolvedInstructions | undefined {
+		if (!this.#deps.resolveInstructions || !instructions?.includes("@")) return undefined;
+		const hit = this.#resolvedValues.get(this.#resolveKey(instructions));
+		if (!hit) void this.#resolveAsync(instructions);
+		return hit;
+	}
+
+	/** Preview lines for an instructions string: the expanded text with a linked `Source:` per file, or a warning for a missing one. */
+	#instructionLines(instructions: string | undefined, width: number): string[] {
+		const trimmed = instructions?.trim();
+		if (!trimmed) return [theme.fg("muted", "(none)")];
+		const resolved = this.#resolved(instructions);
+		if (!resolved || resolved.refs.length === 0) return wrap(trimmed, width);
+		const lines = [...wrap(resolved.text.trim(), width), ""];
+		for (const ref of resolved.refs) {
+			if (ref.exists) lines.push(`${theme.fg("dim", "Source:")} ${fileHyperlink(ref.path, ref.path)}`);
+			else lines.push(...wrap(theme.fg("warning", `⚠ Missing file ${ref.ref} → ${ref.path}`), width));
+		}
+		return lines;
+	}
+
+	/** The native form of {@link #instructionLines}; the link rides the span's `href`. */
+	#instructionNodes(instructions: string | undefined): NativeNode[] {
+		const trimmed = instructions?.trim();
+		if (!trimmed) return [text([span("(none)", "muted")])];
+		const resolved = this.#resolved(instructions);
+		if (!resolved || resolved.refs.length === 0) return [text(trimmed, { wrap: "word" })];
+		return [
+			text(resolved.text.trim(), { wrap: "word" }),
+			...resolved.refs.map(ref =>
+				ref.exists
+					? text([span("Source: ", "dim"), fileLinkSpan(ref.path, ref.path)], { wrap: "word" })
+					: text([span(`⚠ Missing file ${ref.ref} → ${ref.path}`, "warning")], { wrap: "word" }),
+			),
+		];
+	}
+
+	/** The instructions string of advisor `index`, or the shared one for `-1`. */
+	#instructionsOf(index: number): string | undefined {
+		return index < 0 ? this.#doc.instructions : this.#doc.advisors[index]?.instructions;
+	}
+
+	/** The instructions the `f` key acts on: the detail's advisor, or the roster's highlighted advisor / shared entry. */
+	#editTargetIndex(): number | undefined {
+		if (this.#screen === "detail") return this.#detailIndex;
+		if (this.#screen !== "list") return undefined;
+		const value = this.#active instanceof SelectList ? (this.#active.getSelectedItem()?.value ?? "") : "";
+		if (value === "shared") return -1;
+		const match = /^advisor:(\d+)$/.exec(value);
+		return match ? Number(match[1]) : undefined;
+	}
+
+	/** Whether `f` has a referenced file to edit here. */
+	#canEditRef(): boolean {
+		if (!this.#deps.editFile) return false;
+		const index = this.#editTargetIndex();
+		return index !== undefined && (this.#resolved(this.#instructionsOf(index))?.refs.length ?? 0) > 0;
+	}
+
+	/** Prefs-page row opening the instruction string's referenced file(s); absent when it has none. */
+	#editRefRows(instructions: string | undefined): TspPrefsRow[] {
+		const refs = this.#deps.editFile ? (this.#resolved(instructions)?.refs ?? []) : [];
+		if (refs.length === 0) return [];
+		return [
+			{
+				id: "editRef",
+				label: "Referenced file",
+				hint: refs.map(ref => (ref.exists ? ref.path : `${ref.path} (missing)`)).join(" · "),
+				control: {
+					k: "action",
+					label: refs.length === 1 ? "Edit file…" : `Edit ${refs.length} files…`,
+					act: "edit",
+				},
+			},
+		];
+	}
+
+	#runEditReferenced(index: number): void {
+		void this.#editReferenced(index).catch(err => {
+			this.#cb.notify(`Advisor config: ${err instanceof Error ? err.message : String(err)}`);
+		});
+	}
+
+	/** `f`: edit the file behind an `@import`: directly for one, through a picker for several. */
+	async #editReferenced(index: number): Promise<void> {
+		const resolved = await this.#resolveAsync(this.#instructionsOf(index));
+		const refs = resolved?.refs ?? [];
+		if (refs.length === 0 || !this.#deps.editFile) return;
+		if (refs.length === 1) {
+			await this.#editRef(refs[0], index);
+			return;
+		}
+		const active = this.#active;
+		const selected = active instanceof SelectList ? active.getSelectedItem()?.value : undefined;
+		const back = this.#screen === "detail" ? () => this.#showDetail(index) : () => this.#showList(selected);
+		this.#showRefPicker(refs, index, back);
+	}
+
+	#refsIndex = 0;
+
+	#showRefPicker(refs: readonly AdvisorInstructionRef[], index: number, back: () => void): void {
+		this.#refsIndex = index;
+		const items: SelectItem[] = refs.map((ref, i) => ({
+			value: String(i),
+			label: ref.ref,
+			description: ref.exists ? ref.path : `${ref.path} (missing)`,
+		}));
+		const list = new SelectList(items, Math.max(1, items.length), getSelectListTheme());
+		list.onSelect = item => {
+			const ref = refs[Number(item.value)];
+			if (!ref) return;
+			void this.#editRef(ref, index)
+				.catch(err => {
+					this.#cb.notify(`Advisor config: ${err instanceof Error ? err.message : String(err)}`);
+				})
+				.then(back);
+		};
+		list.onCancel = back;
+		this.#setScreen(
+			"refs",
+			list,
+			`${editorKey("tui.select.confirm")} / click edit file · ${editorKey("tui.select.cancel")} back`,
+			{
+				title: "Edit referenced file",
+				subtitle: "Instructions that import these files read their current text.",
+				icon: "doc",
+				noun: "files",
+			},
+		);
+	}
+
+	/** Open one referenced file in the external editor (the TUI suspended around it) and refresh the previews. */
+	async #editRef(ref: AdvisorInstructionRef, index: number): Promise<void> {
+		const editFile = this.#deps.editFile;
+		if (!editFile) return;
+		if (!ref.exists) {
+			this.#cb.notify(`Referenced file is missing: ${ref.path}`);
+			return;
+		}
+		if (this.#deps.hasEditor && !this.#deps.hasEditor()) {
+			this.#cb.notify("No editor configured: set $VISUAL or $EDITOR.");
+			return;
+		}
+		let changed: string | null = null;
+		try {
+			this.#tui.stop();
+			changed = await editFile(ref.path);
+		} finally {
+			this.#tui.start();
+			this.#tui.requestRender(true);
+		}
+		// Any advisor may import the edited file, so every cached resolution is stale.
+		this.#invalidateResolved();
+		await this.#resolveAsync(this.#instructionsOf(index));
+		if (changed !== null) this.#cb.notify(`Saved ${ref.path}`);
+		this.#cb.requestRender();
 	}
 
 	/** `index === -1` edits the shared top-level instructions; otherwise advisor[index]. */

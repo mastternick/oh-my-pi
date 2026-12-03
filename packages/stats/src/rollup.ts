@@ -920,8 +920,7 @@ export function getAuxiliaryCost(cutoff: number | null = null): AuxiliaryCostSta
 		row.models = ranked.slice(0, AUXILIARY_MODELS_SHOWN).map(([model, calls]) => ({ model, calls }));
 		row.modelCount = ranked.length;
 		row.usageMissing =
-			row.cost === 0 &&
-			row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens === 0;
+			row.cost === 0 && row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens === 0;
 		auxiliary.totalRequests += row.calls;
 		auxiliary.totalInputTokens += row.inputTokens;
 		auxiliary.totalOutputTokens += row.outputTokens;

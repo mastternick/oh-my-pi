@@ -123,8 +123,7 @@ export function AuxiliaryCostCard({ active, range, index }: { active: boolean; r
 							<strong>Total auxiliary</strong>{" "}
 							<span className="num">
 								{formatEstimatedCost(data.auxiliary.totalCost, data.auxiliary.unpricedCalls)} ·{" "}
-								{formatPercent(data.auxiliary.share)} ·{" "}
-								{formatInteger(data.auxiliary.totalRequests)} calls ·{" "}
+								{formatPercent(data.auxiliary.share)} · {formatInteger(data.auxiliary.totalRequests)} calls ·{" "}
 								{formatCompact(data.auxiliary.totalInputTokens)} in ·{" "}
 								{formatCompact(data.auxiliary.totalOutputTokens)} out ·{" "}
 								{formatCompact(data.auxiliary.totalCacheReadTokens)} cache read

@@ -488,7 +488,11 @@ describe("sub-rows render as a tree labelled with their owner", () => {
 	});
 
 	/** Main-panel text of a rendered line: the sidebar and the frame's right edge removed. */
-	const mainPanel = (line: string) => line.replace(/^│[^│]*│/, "").replace(/│\s*$/, "").trimEnd();
+	const mainPanel = (line: string) =>
+		line
+			.replace(/^│[^│]*│/, "")
+			.replace(/│\s*$/, "")
+			.trimEnd();
 
 	/** The seven tree rows beneath the advisor root row, in render order. */
 	function advisorTree(hub: HubHarness): string[] {

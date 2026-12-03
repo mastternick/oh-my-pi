@@ -402,11 +402,7 @@ describe("advisor roster coordinator", () => {
 		fs.writeFileSync(watchdog, "advisors:\n  - name: Session coach\n", "utf8");
 		try {
 			const { host, applied } = createHost(CATALOG, MANUAL, request =>
-				rosterAnswers(
-					request,
-					{ coach: "agent-end", security: "turn-1" },
-					{ effort_security: "high" },
-				),
+				rosterAnswers(request, { coach: "agent-end", security: "turn-1" }, { effort_security: "high" }),
 			);
 			const coordinator = new AdvisorRosterCoordinator(host);
 			await coordinator.beginTask("ship the security fix");

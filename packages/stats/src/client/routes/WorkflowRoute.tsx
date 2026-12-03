@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { getWorkflowStats } from "../api";
+import { getWorkflowStats } from "../workflow-api";
 import { BarList, ShareBar } from "../charts";
 import {
 	formatCompact,

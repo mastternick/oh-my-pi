@@ -461,6 +461,38 @@ export function selectionsToAdvisorConfigs(
 	return configs;
 }
 
+/** Persona slug whose retrospective always runs at the final boundary. */
+const MANDATORY_FINAL_SLUG = "coach";
+
+/**
+ * Ensure the final verdict selects the coach when the (preset-scoped) catalog offers it.
+ * The appended selection mirrors an `inherit` answer in {@link parseAdvisorRosterVerdict}:
+ * the manual fallback chain when configured, otherwise the preset role downstream.
+ */
+export function withMandatoryCoach(
+	catalog: readonly PersonaCatalogEntry[],
+	manual: readonly AdvisorConfig[],
+	verdict: AdvisorRosterVerdict,
+): AdvisorRosterVerdict {
+	const entry = catalog.find(candidate => candidate.slug === MANDATORY_FINAL_SLUG);
+	if (!entry || verdict.selections.some(selection => selection.slug === entry.slug)) return verdict;
+	const configuredModel = manualFor(manual, entry)?.model;
+	const model = baseModel(configuredModel) ? configuredModel?.trim() : undefined;
+	return {
+		...verdict,
+		selections: [
+			...verdict.selections,
+			{
+				slug: entry.slug,
+				reviewMode: "agent-end",
+				reviewInterval: 1,
+				...(model ? { model } : {}),
+				expiresAt: verdict.expiresAt,
+			},
+		],
+	};
+}
+
 /** One tool-call path and per-turn signals the judge can see without another scan. */
 export interface AdvisorRosterSignals {
 	changedPaths: string[];
@@ -596,9 +628,8 @@ export interface AdvisorBoundaryDelivery {
  *
  * A judge failure at the terminal boundary restores the manual roster and
  * returns to the unchanged cadence path, never to a select-none roster. When
- * every candidate failed, the manual roster is restored and no retrospective
- * runs: the task is complete, and the outage is reported once through
- * `onUnavailable` and the notifier.
+ * every candidate failed, the manual roster is restored the same way and the
+ * outage is reported once through `onUnavailable` and the notifier.
  */
 export async function deliverAdvisorBoundary(
 	coordinator: AdvisorRosterCoordinator,
@@ -712,8 +743,15 @@ export class AdvisorRosterCoordinator {
 	 * Judge the final boundary and apply the retrospective roster. Returns the
 	 * number of advisors to dispatch (possibly zero, a deliberate suspension);
 	 * `undefined` means the judge failed and the manual roster is live for the
-	 * normal cadence. When every candidate failed, the manual roster is restored
-	 * and `0` returned: the task is complete, so no retrospective runs.
+	 * normal cadence. The Session Coach (`coach`) retrospective is guaranteed: when
+	 * the preset-scoped catalog contains it and the judge did not select it, it is
+	 * appended as an agent-end selection (interval 1, model as for an `inherit`
+	 * answer); every other advisor keeps the judge's choice, so zero other
+	 * advisors stays a deliberate suspension. When every candidate failed (the
+	 * outage is still reported once), the manual roster is restored like a judge
+	 * failure: `undefined`, so its agent-end advisors still run the retrospective.
+	 * On the catalog-missing, judge-failure and all-candidates-failed paths the
+	 * coach runs only if the manual roster contains it.
 	 */
 	async prepareFinalRoster(messages: readonly AgentMessage[], signal?: AbortSignal): Promise<number | undefined> {
 		if (!this.#taskActive) {
@@ -734,18 +772,19 @@ export class AdvisorRosterCoordinator {
 			verdict = await this.#decide("final", catalog, signal, messages);
 		} catch (error) {
 			if (!(error instanceof AdvisorRosterUnavailableError)) throw error;
-			this.restore();
-			return 0;
+			this.#restoreForFinalFallback();
+			return undefined;
 		}
 		if (!verdict) {
 			this.#restoreForFinalFallback();
 			return undefined;
 		}
-		return this.#applyOrRestore(catalog, verdict, {
+		const forced = withMandatoryCoach(catalog, this.#manual?.configs ?? [], verdict);
+		return this.#applyOrRestore(catalog, forced, {
 			forceAgentEnd: true,
 			restoreSeedTo: this.#taskStartIndex,
 		})
-			? verdict.selections.length
+			? forced.selections.length
 			: undefined;
 	}
 

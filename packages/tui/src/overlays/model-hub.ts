@@ -83,16 +83,32 @@ const MODEL_HUB_BODY_MIN_WIDTH = 28;
  * chain's fallback entries, or the trailing "+ New role…". Fallback rows under
  * a chain-key header carry the key in `role` — `retry.fallbackChains` treats
  * roles, `provider/model-id`, and `provider/*` keys uniformly.
+ *
+ * Sub-rows (fallback, compaction, childRole) hang off their role as a tree:
+ * `branch` is the glyph prefix (`├`, `└`, or `│ ├` / `  └` one level deeper)
+ * computed once in layout, where the last sibling is known; `owner` is the
+ * lowercase name of the role (or child) the row belongs to and is shown in
+ * its label. `compaction.onFallback` marks the compaction of a fallback model.
  */
 type RolesRow =
 	| { kind: "role"; role: string }
 	| { kind: "chainKey"; role: string }
-	| { kind: "fallback"; role: string; chainIndex: number; selector: string }
+	| { kind: "fallback"; role: string; chainIndex: number; selector: string; owner: string; branch: string }
 	| { kind: "separator" }
 	| { kind: "newFallback" }
-	| { kind: "compaction"; parent: string; model: string; compactor: string | undefined }
-	| { kind: "childRole"; role: string; parent: string }
+	| {
+			kind: "compaction";
+			parent: string;
+			model: string;
+			compactor: string | undefined;
+			owner: string;
+			onFallback: boolean;
+			branch: string;
+	  }
+	| { kind: "childRole"; role: string; parent: string; branch: string }
 	| { kind: "newRole" };
+
+type RolesSubRow = Extract<RolesRow, { branch: string }>;
 
 /**
  * What the model browser is currently picking for: a role's model, a slot in
@@ -426,6 +442,12 @@ function childRoleName(row: { role: string; parent: string }): string {
 	const name = row.role.slice(row.parent.length + 1);
 	// Advisor instances number duplicates `critic-2`; show them by name instead.
 	return row.parent === "advisor" ? name.replace(/-(\d+)$/, " $1") : name;
+}
+
+/** Dim label prefix of a tree sub-row; the value follows it. */
+function rolesSubRowLabel(row: Extract<RolesRow, { kind: "fallback" | "compaction" }>): string {
+	if (row.kind === "fallback") return `fallback ${row.owner}: `;
+	return `${row.onFallback ? "compaction fallback" : "compaction"} ${row.owner}: `;
 }
 
 /** Stable native list-item key of a Roles-view row. */
@@ -1051,34 +1073,73 @@ export class ModelHubComponent implements Component {
 		return model && compactor && compactor !== model ? model : undefined;
 	}
 
-	/** Roles-view rows for `tab`, in the order they render: a role, its fallbacks, then its children with their fallbacks. */
+	/**
+	 * Roles-view rows for `tab`, in the order they render: a role, then its tree of sub-rows — its compaction and
+	 * fallbacks (each with a compaction row when routed elsewhere) and child roles, each child followed by its own
+	 * fallbacks one level deeper. Tree branch glyphs are assigned here, where the last sibling is known.
+	 */
 	#layoutRolesRows(tab: RoleTab): RolesRow[] {
 		const rows: RolesRow[] = [];
 		const chains = this.#fallbackChains();
-		const addRow = (row: RolesRow): void => {
-			rows.push(row);
+		type TreeEntry = { row: RolesSubRow; level: 1 | 2 };
+		const roleOwner = (role: string): string => {
+			const info = this.#settings.getRoleInfo(role);
+			return (info.tag ?? info.name ?? role).toLowerCase();
+		};
+		const compactionOf = (row: RolesRow, owner: string): RolesSubRow | undefined => {
 			const model = this.#compactionRowModel(row);
-			if (model) {
-				rows.push({
-					kind: "compaction",
-					parent: rolesRowKey(row, rows.length - 1),
-					model,
-					compactor: this.#settings.compactionModels[model] || undefined,
-				});
+			if (!model) return undefined;
+			return {
+				kind: "compaction",
+				parent: rolesRowKey(row, rows.length),
+				model,
+				compactor: this.#settings.compactionModels[model] || undefined,
+				owner,
+				onFallback: row.kind === "fallback",
+				branch: "",
+			};
+		};
+		const addFallbacks = (entries: TreeEntry[], role: string, owner: string, level: 1 | 2): void => {
+			const chain = chains[role] ?? [];
+			for (let i = 0; i < chain.length; i++) {
+				const row: RolesSubRow = { kind: "fallback", role, chainIndex: i, selector: chain[i], owner, branch: "" };
+				entries.push({ row, level });
+				const compaction = compactionOf(row, owner);
+				if (compaction) entries.push({ row: compaction, level });
 			}
 		};
-		const addFallbacks = (role: string): void => {
-			const chain = chains[role] ?? [];
-			for (let i = 0; i < chain.length; i++) addRow({ kind: "fallback", role, chainIndex: i, selector: chain[i] });
+		/** Assign branch glyphs to one role's sub-rows (in order) and append them. */
+		const flushTree = (entries: TreeEntry[]): void => {
+			let lastTop = -1;
+			entries.forEach((entry, i) => {
+				if (entry.level === 1) lastTop = i;
+			});
+			let parentLast = true;
+			entries.forEach((entry, i) => {
+				if (entry.level === 1) {
+					parentLast = i === lastTop;
+					entry.row.branch = parentLast ? "└" : "├";
+				} else {
+					const last = entries[i + 1]?.level !== 2;
+					entry.row.branch = `${parentLast ? " " : "│"} ${last ? "└" : "├"}`;
+				}
+				rows.push(entry.row);
+			});
 		};
 		const appendRoles = (roles: ReadonlyArray<string>): void => {
 			for (const role of roles) {
-				addRow({ kind: "role", role });
-				addFallbacks(role);
+				const roleRow: RolesRow = { kind: "role", role };
+				rows.push(roleRow);
+				const owner = roleOwner(role);
+				const entries: TreeEntry[] = [];
+				const compaction = compactionOf(roleRow, owner);
+				if (compaction) entries.push({ row: compaction, level: 1 });
+				addFallbacks(entries, role, owner, 1);
 				for (const child of this.#childRoleIds(role)) {
-					rows.push({ kind: "childRole", role: child, parent: role });
-					addFallbacks(child);
+					entries.push({ row: { kind: "childRole", role: child, parent: role, branch: "" }, level: 1 });
+					addFallbacks(entries, child, childRoleName({ role: child, parent: role }), 2);
 				}
+				flushTree(entries);
 			}
 		};
 		const visibleRoles = this.#visibleRoleIds();
@@ -1098,7 +1159,9 @@ export class ModelHubComponent implements Component {
 			.sort();
 		for (const key of modelKeys) {
 			rows.push({ kind: "chainKey", role: key });
-			addFallbacks(key);
+			const entries: TreeEntry[] = [];
+			addFallbacks(entries, key, key, 1);
+			flushTree(entries);
 		}
 		rows.push({ kind: "newFallback" });
 		return rows;
@@ -3252,17 +3315,17 @@ export class ModelHubComponent implements Component {
 			}
 
 			if (rowDef.kind === "fallback") {
-				const branch = theme.fg("dim", `${"".padEnd(tagWidth + 3)}↳`);
+				const branch = theme.fg("dim", `${"".padEnd(tagWidth + 5)}${rowDef.branch}`);
 				const selector = selected ? theme.fg("accent", rowDef.selector) : theme.fg("muted", rowDef.selector);
-				let line = ` ${cursor} ${branch} ${theme.fg("dim", "fallback: ")}${selector}`;
+				let line = ` ${cursor} ${branch} ${theme.fg("dim", rolesSubRowLabel(rowDef))}${selector}`;
 				line = this.#finishRolesRow(line, width, hovered);
 				lines.push(line);
 				continue;
 			}
 
 			if (rowDef.kind === "compaction") {
-				const branch = theme.fg("dim", `${"".padEnd(tagWidth + 3)}↳`);
-				const label = theme.fg("dim", `compaction: ${rowDef.compactor ?? "(itself)"}`);
+				const branch = theme.fg("dim", `${"".padEnd(tagWidth + 5)}${rowDef.branch}`);
+				const label = theme.fg("dim", `${rolesSubRowLabel(rowDef)}${rowDef.compactor ?? "(itself)"}`);
 				let line = ` ${cursor} ${branch} ${label}`;
 				line = this.#finishRolesRow(line, width, hovered);
 				lines.push(line);
@@ -3270,7 +3333,7 @@ export class ModelHubComponent implements Component {
 			}
 
 			if (rowDef.kind === "childRole") {
-				const branch = theme.fg("dim", `${"".padEnd(tagWidth + 3)}↳`);
+				const branch = theme.fg("dim", `${"".padEnd(tagWidth + 5)}${rowDef.branch}`);
 				const value = this.#childRoleValue(rowDef.role, rowDef.parent);
 				const label = theme.fg("dim", `${childRoleName(rowDef)}: ${value}`);
 				let line = ` ${cursor} ${branch} ${label}`;
@@ -3834,7 +3897,13 @@ export class ModelHubComponent implements Component {
 			case "fallback":
 				return node(
 					"item",
-					{ label: [span("  ↳ ", "dim"), span("fallback: ", "dim"), span(rowDef.selector, "muted")] },
+					{
+						label: [
+							span(`    ${rowDef.branch} `, "dim"),
+							span(rolesSubRowLabel(rowDef), "dim"),
+							span(rowDef.selector, "muted"),
+						],
+					},
 					undefined,
 					key,
 				);
@@ -3843,8 +3912,8 @@ export class ModelHubComponent implements Component {
 					"item",
 					{
 						label: [
-							span("  ↳ ", "dim"),
-							span("compaction: ", "dim"),
+							span(`    ${rowDef.branch} `, "dim"),
+							span(rolesSubRowLabel(rowDef), "dim"),
 							span(rowDef.compactor ?? "(itself)", "dim"),
 						],
 					},
@@ -3856,7 +3925,7 @@ export class ModelHubComponent implements Component {
 					"item",
 					{
 						label: [
-							span("  ↳ ", "dim"),
+							span(`    ${rowDef.branch} `, "dim"),
 							span(`${childRoleName(rowDef)}: `, "dim"),
 							span(this.#childRoleValue(rowDef.role, rowDef.parent), "dim"),
 						],

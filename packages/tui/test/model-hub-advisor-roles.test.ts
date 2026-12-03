@@ -184,9 +184,10 @@ function openRoles(key: (data: string) => void): void {
 	key(ENTER);
 }
 
-function moveCursorTo(hub: HubHarness, needle: string): void {
+function moveCursorTo(hub: HubHarness, needle: string | RegExp): void {
 	for (let i = 0; i < 40; i++) {
-		if (hub.lines().some(l => l.includes(needle) && l.includes(theme.nav.cursor))) return;
+		const onRow = (l: string) => (typeof needle === "string" ? l.includes(needle) : needle.test(l));
+		if (hub.lines().some(l => onRow(l) && l.includes(theme.nav.cursor))) return;
 		hub.key(DOWN);
 	}
 	throw new Error(`cursor never reached a row containing "${needle}"`);
@@ -219,9 +220,9 @@ describe("advisor roles nest under advisor", () => {
 		const hub = createHub(setup());
 		openRoles(hub.key);
 		const lines = hub.lines();
-		const advisorAt = lines.findIndex(l => /\badvisor\b/.test(l) && !l.includes("↳"));
-		const criticAt = lines.findIndex(l => l.includes("↳") && l.includes("critic:"));
-		const coachAt = lines.findIndex(l => l.includes("↳") && l.includes("coach:"));
+		const advisorAt = lines.findIndex(l => /\badvisor\b/.test(l) && !/[├└]/.test(l));
+		const criticAt = lines.findIndex(l => /[├└] critic:/.test(l));
+		const coachAt = lines.findIndex(l => /[├└] coach:/.test(l));
 		expect(advisorAt).toBeGreaterThanOrEqual(0);
 		// Children sort by role id: advisor-coach before advisor-critic.
 		expect(coachAt).toBeGreaterThan(advisorAt);
@@ -260,18 +261,18 @@ describe("advisor roles nest under advisor", () => {
 		const state = setup();
 		const hub = createHub(state);
 		openRoles(hub.key);
-		moveCursorTo(hub, "↳ critic:");
+		moveCursorTo(hub, /[├└] critic:/);
 		hub.key("a");
 		hub.key(ENTER);
 		await hub.flush();
 		expect(hub.added).toEqual([{ parent: "advisor", templateId: "critic" }]);
 		expect(state.knownRoleIds).toContain("advisor-critic-2");
 		// The row label drops the `advisor-` prefix and shows the duplicate suffix as ` 2`.
-		expect(hub.body()).toContain("↳ critic 2: (itself)");
+		expect(hub.body()).toMatch(/[├└] critic 2: \(itself\)/);
 		// The cursor follows the newly created child.
-		expect(hub.lines().some(l => l.includes("↳ critic 2:") && l.includes(theme.nav.cursor))).toBe(true);
+		expect(hub.lines().some(l => /[├└] critic 2:/.test(l) && l.includes(theme.nav.cursor))).toBe(true);
 
-		moveCursorTo(hub, "↳ critic 2:");
+		moveCursorTo(hub, /[├└] critic 2:/);
 		hub.key("a");
 		hub.key(ENTER);
 		await hub.flush();
@@ -284,7 +285,7 @@ describe("advisor roles nest under advisor", () => {
 		state.roles["advisor-coach"] = "openai/gpt-mini";
 		const hub = createHub(state);
 		openRoles(hub.key);
-		moveCursorTo(hub, "↳ coach:");
+		moveCursorTo(hub, /[├└] coach:/);
 		expect(footer(hub)).toContain("use advisor");
 		hub.key("x");
 		expect(hub.assigned).toContain("advisor-coach:@advisor");
@@ -295,7 +296,7 @@ describe("advisor roles nest under advisor", () => {
 		const state = setup();
 		const hub = createHub(state);
 		openRoles(hub.key);
-		moveCursorTo(hub, "↳ critic:");
+		moveCursorTo(hub, /[├└] critic:/);
 		expect(footer(hub)).toContain("remove");
 		hub.key("x");
 		const strip = hub.describe().strip;
@@ -317,7 +318,7 @@ describe("advisor roles nest under advisor", () => {
 			templates: TEMPLATES,
 		});
 		openRoles(hub.key);
-		moveCursorTo(hub, "↳ lifeos:");
+		moveCursorTo(hub, /[├└] lifeos:/);
 		const line = footer(hub);
 		expect(line).toContain("use mcp");
 		expect(line).not.toContain("remove");

@@ -28,7 +28,7 @@ import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import { logger } from "@oh-my-pi/pi-utils";
 import { slugifyAdvisorName } from "../advisor";
 import { loadPersonaCatalog, type PersonaCatalogEntry, type PersonaCatalogLoad } from "../advisor/personas";
-import { formatModelString, resolveModelOverride } from "../config/model-resolver";
+import { formatModelString } from "../config/model-resolver";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import { cfgAdvisorRosterCandidateTimeoutMs, cfgAdvisorRosterFailureNotifyCommand } from "../advisor/settings";
@@ -38,8 +38,6 @@ import { isAdvisorCard } from "./queued-messages";
 
 const QUESTIONS = judgeQuestions(questionFile);
 
-/** Model labels offered per advisor question; enough for a real session pool without an unbounded question set. */
-const MAX_MODEL_CHOICES = 24;
 /** Bounds on the task state the judge sees. */
 const MAX_TASK_CHARS = 4000;
 const MAX_PATHS = 40;
@@ -81,8 +79,6 @@ export interface AdvisorRosterRequestInput {
 	catalog: readonly PersonaCatalogEntry[];
 	manual: readonly AdvisorConfig[];
 	currentModel?: string;
-	/** Explicit model selectors offered to the judge; validated on the way back. */
-	modelSelectors: readonly string[];
 	changedPaths: readonly string[];
 	riskMarkers: readonly string[];
 	previousFindings: readonly string[];
@@ -91,21 +87,12 @@ export interface AdvisorRosterRequestInput {
 	askExpiry: boolean;
 }
 
-/** A built request plus the model labels its answers may legitimately name. */
-export interface AdvisorRosterRequest {
-	request: JudgmentRequest<Questions>;
-	modelChoices: string[];
-}
-
 export interface AdvisorRosterParseOptions {
 	catalog: readonly PersonaCatalogEntry[];
 	manual: readonly AdvisorConfig[];
-	modelChoices: readonly string[];
 	/** Expiry used on the final boundary, where no expiry question is asked. */
 	defaultExpiry: AdvisorRosterExpiry;
 	askExpiry: boolean;
-	/** Explicit-selector validator; role aliases are accepted internally and never reach it. */
-	validateModel?: (selector: string) => boolean;
 }
 
 /** Raised when a judge answer is malformed, names an unknown slug, or carries an invalid value. */
@@ -235,31 +222,35 @@ function manualFor(manual: readonly AdvisorConfig[], entry: PersonaCatalogEntry)
 	});
 }
 
-/** Deduplicated model labels: the session model first, then manually configured models, then the available pool. */
-export function buildModelChoices(
-	available: readonly Model[],
-	current: Model | undefined,
-	manual: readonly AdvisorConfig[],
-): string[] {
-	const selectors: string[] = [];
-	const add = (selector: string | undefined): void => {
-		if (!selector || selector.startsWith("@") || selectors.includes(selector)) return;
-		if (selectors.length < MAX_MODEL_CHOICES) selectors.push(selector);
-	};
-	if (current) add(formatModelString(current));
-	for (const advisor of manual) add(baseModel(advisor.model));
-	for (const model of available) {
-		if (selectors.length >= MAX_MODEL_CHOICES) break;
-		add(formatModelString(model));
-	}
-	return selectors;
+/** Advisor roles backing a catalog slug; a numbered instance (`critic-2`) also falls back to its base role. */
+function advisorRoles(slug: string): string[] {
+	const base = slug.replace(/-\d+$/, "");
+	return base === slug ? [`advisor-${slug}`] : [`advisor-${slug}`, `advisor-${base}`];
+}
+
+/** Role selector chain for a persona, with the judge's effort suffix applied to every link when given. */
+function advisorRoleSelector(slug: string, effort?: AdvisorEffort): string {
+	return advisorRoles(slug)
+		.map(role => (effort ? withEffort(`@${role}`, effort) : `@${role}`))
+		.join(", ");
+}
+
+/**
+ * Keep only personas that have a model to run on: a defined `advisor-<slug>` role (or a numbered
+ * instance's base role), or a manual entry that carries its own model. Others must not be offered.
+ */
+export function filterCatalogByRoles(
+	catalog: readonly PersonaCatalogEntry[],
+	hasRole: (role: string) => boolean,
+	manual: readonly AdvisorConfig[] = [],
+): PersonaCatalogEntry[] {
+	return catalog.filter(
+		entry => advisorRoles(entry.slug).some(hasRole) || Boolean(manualFor(manual, entry)?.model?.trim()),
+	);
 }
 
 /** The judge's structured view of the task; every value is JSON so the native judge receives it verbatim. */
-function buildState(
-	input: AdvisorRosterRequestInput,
-	modelChoices: readonly string[],
-): JudgmentRequest<Questions>["state"] {
+function buildState(input: AdvisorRosterRequestInput): JudgmentRequest<Questions>["state"] {
 	const manual = input.manual.map(advisor => {
 		const matched = input.catalog.find(entry => manualFor([advisor], entry) === advisor);
 		return {
@@ -283,7 +274,6 @@ function buildState(
 		})),
 		manualRoster: manual,
 		currentModel: input.currentModel ?? "",
-		modelChoices: [...modelChoices],
 		changedPaths: input.changedPaths.slice(0, MAX_PATHS),
 		riskMarkers: [...input.riskMarkers],
 		previousFindings: input.previousFindings.slice(-MAX_FINDINGS),
@@ -293,31 +283,20 @@ function buildState(
 
 /**
  * Build the typed roster question set for one boundary. One cadence question per
- * catalog slug encodes both participation and cadence; model and effort are
- * per-advisor temporary overrides; expiry applies to the whole roster.
+ * catalog slug encodes both participation and cadence; effort is a per-advisor
+ * temporary override; expiry applies to the whole roster. The advisor's model is
+ * never asked: it always comes from its preset role (or manual entry).
  */
-export function buildAdvisorRosterRequest(input: AdvisorRosterRequestInput): AdvisorRosterRequest | undefined {
+export function buildAdvisorRosterRequest(input: AdvisorRosterRequestInput): JudgmentRequest<Questions> | undefined {
 	if (input.catalog.length === 0) return undefined;
-	const modelChoices = [...input.modelSelectors];
-	const modelCriteria: Record<string, string | null> = {
-		inherit: "Keep this advisor's configured model.",
-	};
-	for (const selector of modelChoices) modelCriteria[selector] = null;
 	const questions: Questions = {};
 	for (const entry of input.catalog) {
 		const context = { slug: entry.slug, label: entry.label, description: entry.description ?? "" };
 		questions[`cadence_${entry.slug}`] = renderQuestion(QUESTIONS.cadence, context);
-		questions[`model_${entry.slug}`] = {
-			...renderQuestion(QUESTIONS.model, context),
-			criteria: modelCriteria,
-		};
 		questions[`effort_${entry.slug}`] = renderQuestion(QUESTIONS.effort, context);
 	}
 	if (input.askExpiry) questions.expiry = renderQuestion(QUESTIONS.expiry, {});
-	return {
-		request: { state: buildState(input, modelChoices), questions },
-		modelChoices,
-	};
+	return { state: buildState(input), questions };
 }
 
 function choiceAnswer(answers: Readonly<Record<string, Answer>>, id: string): string {
@@ -340,22 +319,6 @@ function isExpiry(label: string): label is AdvisorRosterExpiry {
 	return label === "task-end" || label === "phase-end";
 }
 
-/**
- * Validate a model selector: a judge-chosen selector must be one of the offered
- * labels; a role selector (`@…`) is accepted only as the trusted inherited base.
- */
-function selectorAllowed(
-	selector: string,
-	options: AdvisorRosterParseOptions,
-	validateModel: ((selector: string) => boolean) | undefined,
-	trustedRoleBase?: string,
-): boolean {
-	const base = selector.replace(THINKING_SUFFIX, "");
-	if (base.startsWith("@")) return base === trustedRoleBase;
-	if (!options.modelChoices.includes(base)) return false;
-	return validateModel?.(selector) ?? true;
-}
-
 /** A validated judge verdict: the selected advisors plus the roster's expiry. */
 export interface AdvisorRosterVerdict {
 	selections: AdvisorRosterSelection[];
@@ -375,7 +338,7 @@ export function parseAdvisorRosterVerdict(
 	const catalogBySlug = new Map(options.catalog.map(entry => [entry.slug, entry]));
 	const knownSlugs = new Set(catalogBySlug.keys());
 	for (const id of Object.keys(answers)) {
-		const match = /^(?:cadence|model|effort)_(.+)$/.exec(id);
+		const match = /^(?:cadence|effort)_(.+)$/.exec(id);
 		if (match && !knownSlugs.has(match[1]!)) {
 			throw new AdvisorRosterError(`the judge named unknown catalog slug "${match[1]}"`);
 		}
@@ -390,32 +353,22 @@ export function parseAdvisorRosterVerdict(
 		}
 		const cadence = CADENCE[cadenceLabel];
 		if (!cadence) continue;
-		const modelId = `model_${entry.slug}`;
 		const effortId = `effort_${entry.slug}`;
-		const modelLabel = answers[modelId] === undefined ? "inherit" : choiceAnswer(answers, modelId);
 		const effortLabel = answers[effortId] === undefined ? "inherit" : choiceAnswer(answers, effortId);
 		if (effortLabel !== "inherit" && !isEffort(effortLabel)) {
 			throw new AdvisorRosterError(`invalid effort "${effortLabel}" for "${entry.slug}"`);
 		}
-		if (modelLabel !== "inherit" && !selectorAllowed(modelLabel, options, options.validateModel)) {
-			throw new AdvisorRosterError(`invalid model "${modelLabel}" for "${entry.slug}"`);
-		}
 		const configuredModel = manualFor(options.manual, entry)?.model;
 		const manualModel = baseModel(configuredModel);
 		let model: string | undefined;
-		if (modelLabel !== "inherit") model = modelLabel;
-		// Keep the manual fallback chain when no effort is applied; an effort
-		// suffix belongs on the primary selector only.
-		else if (manualModel) model = effortLabel === "inherit" ? configuredModel?.trim() : manualModel;
 		let effort: AdvisorEffort | undefined;
-		if (effortLabel !== "inherit") {
+		if (effortLabel === "inherit") {
+			// Keep the manual fallback chain; otherwise the preset role supplies the model downstream.
+			model = manualModel ? configuredModel?.trim() : undefined;
+		} else {
+			// An effort suffix belongs on the primary selector only. The model itself is never judge-chosen.
 			effort = effortLabel;
-			const base = model ?? `@advisor`;
-			model = withEffort(base, effort);
-			const trustedRoleBase = modelLabel === "inherit" ? (manualModel ?? "@advisor") : undefined;
-			if (!selectorAllowed(model, options, options.validateModel, trustedRoleBase)) {
-				throw new AdvisorRosterError(`invalid effort selector "${model}" for "${entry.slug}"`);
-			}
+			model = manualModel ? withEffort(manualModel, effort) : advisorRoleSelector(entry.slug, effort);
 		}
 		if (cadence.interval < 1 || !Number.isInteger(cadence.interval)) {
 			throw new AdvisorRosterError(`invalid review interval for "${entry.slug}"`);
@@ -444,7 +397,6 @@ export function parseAdvisorRosterAnswers(
 export function validateAdvisorRosterSelections(
 	catalog: readonly PersonaCatalogEntry[],
 	selections: readonly AdvisorRosterSelection[],
-	validateModel?: (selector: string) => boolean,
 ): void {
 	const slugs = new Set(catalog.map(entry => entry.slug));
 	const seen = new Set<string>();
@@ -458,11 +410,8 @@ export function validateAdvisorRosterSelections(
 		if (!Number.isInteger(selection.reviewInterval) || selection.reviewInterval < 1) {
 			throw new AdvisorRosterError(`invalid review interval for "${selection.slug}"`);
 		}
-		if (selection.model !== undefined) {
-			if (!selection.model.trim()) throw new AdvisorRosterError(`empty model for "${selection.slug}"`);
-			if (!selection.model.startsWith("@") && validateModel && !validateModel(selection.model)) {
-				throw new AdvisorRosterError(`invalid model "${selection.model}" for "${selection.slug}"`);
-			}
+		if (selection.model !== undefined && !selection.model.trim()) {
+			throw new AdvisorRosterError(`empty model for "${selection.slug}"`);
 		}
 		if (selection.effort !== undefined && !isEffort(selection.effort)) {
 			throw new AdvisorRosterError(`invalid effort "${selection.effort}" for "${selection.slug}"`);
@@ -497,8 +446,7 @@ export function selectionsToAdvisorConfigs(
 			reviewInterval: options.forceAgentEnd ? 1 : selection.reviewInterval,
 			enabled: true,
 		};
-		const model = selection.model ?? configured?.model;
-		if (model) config.model = model;
+		config.model = selection.model ?? configured?.model ?? advisorRoleSelector(entry.slug);
 		const tools = configured?.tools ?? entry.defaults.tools;
 		if (tools !== undefined) config.tools = [...tools];
 		const maxNotes = configured?.maxNotesPerUpdate ?? entry.defaults.maxNotesPerUpdate;
@@ -597,7 +545,6 @@ export interface AdvisorRosterHost {
 	/** Called once a judgment starts, so the host can show a pending status while the advisor roster is chosen. */
 	onJudgmentPending?: () => void;
 	sessionModel(): Model | undefined;
-	availableModels(): readonly Model[];
 	isEnabled(): boolean;
 	agentDir(): string;
 	getMessages(): readonly AgentMessage[];
@@ -928,7 +875,14 @@ export class AdvisorRosterCoordinator {
 			const loaded = this.#host.loadCatalog
 				? await this.#host.loadCatalog()
 				: await loadPersonaCatalog(this.#host.agentDir());
-			return loaded.entries.length > 0 ? loaded.entries : undefined;
+			// Only personas whose `advisor-<slug>` role the active preset defines are offered; the effective
+			// (merged) roles decide, since a project preset may add or shadow global ones.
+			const scoped = filterCatalogByRoles(
+				loaded.entries,
+				role => this.#host.settings.getModelRole(role) !== undefined,
+				this.#manual?.configs ?? this.#host.getManualConfigs(),
+			);
+			return scoped.length > 0 ? scoped : undefined;
 		} catch (error) {
 			logger.debug("advisor roster: persona catalog unavailable", { error: String(error) });
 			return undefined;
@@ -956,7 +910,6 @@ export class AdvisorRosterCoordinator {
 		// While a temporary roster is live, `getManualConfigs` reports it; the
 		// judge must keep seeing and preserving the captured manual baseline.
 		const manual = this.#manual?.configs ?? host.getManualConfigs();
-		const modelChoices = buildModelChoices(host.availableModels(), currentModel, manual);
 		const built = buildAdvisorRosterRequest({
 			boundary,
 			task: this.#taskText,
@@ -964,7 +917,6 @@ export class AdvisorRosterCoordinator {
 			catalog,
 			manual,
 			currentModel: currentModel ? formatModelString(currentModel) : undefined,
-			modelSelectors: modelChoices,
 			changedPaths,
 			riskMarkers: detectRiskMarkers(this.#taskText, changedPaths),
 			previousFindings: signals.previousFindings,
@@ -995,7 +947,7 @@ export class AdvisorRosterCoordinator {
 		for (let attempt = 1; attempt <= 2; attempt++) {
 			let result: JudgmentResult<Questions>;
 			try {
-				result = await judge.judge(built.request, options);
+				result = await judge.judge(built, options);
 			} catch (error) {
 				if (error instanceof JudgmentUnavailableError) return this.#unavailable(boundary, error.reasons);
 				logger.warn("advisor roster: judge unavailable; keeping the manual roster", {
@@ -1009,10 +961,8 @@ export class AdvisorRosterCoordinator {
 					{
 						catalog,
 						manual,
-						modelChoices: built.modelChoices,
 						defaultExpiry: "task-end",
 						askExpiry: boundary !== "final",
-						validateModel: selector => this.#validModel(selector),
 					},
 					result.answers,
 				);
@@ -1063,14 +1013,6 @@ export class AdvisorRosterCoordinator {
 			onDecision: this.#host.onDecision,
 			telemetry: this.#host.telemetry,
 		});
-	}
-
-	#validModel(selector: string): boolean {
-		if (selector.startsWith("@")) return true;
-		return (
-			resolveModelOverride([selector], this.#host.registry, this.#host.settings, { exactOnly: true }).model !==
-			undefined
-		);
 	}
 }
 

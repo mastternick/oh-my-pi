@@ -1264,9 +1264,9 @@ describe("ModelHub", () => {
 			enterRolesView(hub);
 			const rendered = normalize(hub.render(220));
 			expect(rendered).not.toContain("(itself)");
-			expect(rendered.split("↳ compaction: test/model-a").length - 1).toBe(1);
-			expect(rendered.indexOf("fallback: test/model-b")).toBeLessThan(
-				rendered.indexOf("↳ compaction: test/model-a"),
+			expect(rendered.split("compaction fallback default: test/model-a").length - 1).toBe(1);
+			expect(rendered.indexOf("fallback default: test/model-b")).toBeLessThan(
+				rendered.indexOf("compaction fallback default: test/model-a"),
 			);
 		});
 
@@ -1292,7 +1292,7 @@ describe("ModelHub", () => {
 			expect(onCompactionModelChange).toHaveBeenCalledWith("test/model-b", "test/model-a");
 			expect(onFallbackChainChange).not.toHaveBeenCalled();
 			expect(cfgCompactionModels.get(settings)).toEqual({ "test/model-b": "test/model-a" });
-			expect(normalize(hub.render(220))).toContain("↳ compaction: test/model-a");
+			expect(normalize(hub.render(220))).toContain("compaction fallback default: test/model-a");
 		});
 
 		test("m is inert on a fallback row", () => {
@@ -1322,7 +1322,7 @@ describe("ModelHub", () => {
 
 			expect(onCompactionModelChange).toHaveBeenCalledWith("test/model-a", undefined);
 			expect(cfgCompactionModels.get(settings)).toEqual({});
-			expect(normalize(hub.render(220))).not.toContain("↳ compaction:");
+			expect(normalize(hub.render(220))).not.toMatch(/compaction (?:fallback )?\S+:/);
 		});
 
 		test("a model used by several rows shows a compaction row under each, all backed by one mapping", () => {
@@ -1337,15 +1337,15 @@ describe("ModelHub", () => {
 
 			enterRolesView(hub);
 			// default's role row, its fallback entry, and JUDGE (auto → model-a) each carry a compaction row for model-a
-			expect(normalize(hub.render(220)).split("↳ compaction: test/model-b").length - 1).toBe(3);
+			expect(normalize(hub.render(220)).match(/compaction (?:fallback )?\S+: test\/model-b/g)).toHaveLength(3);
 
 			hub.handleInput(DOWN); // default's role row → its compaction sub-row
 			hub.handleInput("x");
 			expect(onCompactionModelChange).toHaveBeenCalledTimes(1);
 			expect(onCompactionModelChange).toHaveBeenCalledWith("test/model-a", undefined);
 			expect(cfgCompactionModels.get(settings)).toEqual({});
-			expect(normalize(hub.render(220))).not.toContain("↳ compaction: test/model-b");
-			expect(normalize(hub.render(220))).not.toContain("↳ compaction:");
+			expect(normalize(hub.render(220))).not.toMatch(/compaction (?:fallback )?\S+: test\/model-b/);
+			expect(normalize(hub.render(220))).not.toMatch(/compaction (?:fallback )?\S+:/);
 		});
 	});
 
@@ -1366,8 +1366,8 @@ describe("ModelHub", () => {
 
 			enterRolesView(hub);
 			const rendered = normalize(hub.render(220));
-			expect(rendered).toContain("↳ fallback: test/model-a");
-			expect(rendered).toContain("↳ fallback: test/model-b");
+			expect(rendered).toContain("fallback default: test/model-a");
+			expect(rendered).toContain("fallback default: test/model-b");
 		});
 
 		test("f on a role opens fallback assignment and Enter appends the picked model", () => {
@@ -1382,7 +1382,7 @@ describe("ModelHub", () => {
 			hub.handleInput("\n"); // focus already on the model rows: pick the only model
 			expect(onFallbackChainChange).toHaveBeenCalledWith("default", ["test/model-a"]);
 			expect(onAssign).not.toHaveBeenCalled(); // no role assignment, no thinking strip
-			expect(normalize(hub.render(220))).toContain("↳ fallback: test/model-a");
+			expect(normalize(hub.render(220))).toContain("fallback default: test/model-a");
 		});
 
 		test("role fallback candidates honor the role's accepted model kinds", () => {
@@ -1431,7 +1431,7 @@ describe("ModelHub", () => {
 
 			hub.handleInput("x"); // cursor landed on the replaced entry — remove it
 			expect(onFallbackChainChange).toHaveBeenLastCalledWith("default", []);
-			expect(normalize(hub.render(220))).not.toContain("↳");
+			expect(normalize(hub.render(220))).not.toMatch(/[├└] fallback/);
 		});
 
 		test("F2 lowers a fallback entry and the cursor follows it", () => {
@@ -1790,7 +1790,7 @@ describe("ModelHub", () => {
 			expect(onFallbackChainChange).toHaveBeenLastCalledWith("test/model-a", ["test/model-b"]);
 			const rendered = normalize(hub.render(220));
 			expect(rendered).toContain("test/model-a");
-			expect(rendered).toContain("↳ fallback: test/model-b");
+			expect(rendered).toContain("fallback test/model-a: test/model-b");
 		});
 
 		test("provider chip keys the chain by provider/*", () => {
@@ -1843,7 +1843,7 @@ describe("ModelHub", () => {
 			enterRolesView(hub);
 			const rendered = normalize(hub.render(220));
 			expect(rendered).toContain("test/*");
-			expect(rendered).toContain("↳ fallback: test/model-a");
+			expect(rendered).toContain("fallback test/*: test/model-a");
 			expect(rendered).toContain("+ New fallback…");
 			expect(rendered).toMatch(/─{10,}/); // the roles/fallbacks divider
 
@@ -1852,7 +1852,7 @@ describe("ModelHub", () => {
 			hub.handleInput(UP); // test/* header (separator is skipped)
 			hub.handleInput("x");
 			expect(onFallbackChainChange).toHaveBeenLastCalledWith("test/*", []);
-			expect(normalize(hub.render(220))).not.toContain("↳ fallback: test/model-a");
+			expect(normalize(hub.render(220))).not.toContain("fallback test/*: test/model-a");
 		});
 
 		test("t on a fallback entry sets an explicit effort suffix", () => {
@@ -1875,7 +1875,7 @@ describe("ModelHub", () => {
 			hub.handleInput("\x1b[C"); // inherit → off
 			hub.handleInput("\n");
 			expect(onFallbackChainChange).toHaveBeenLastCalledWith("default", [`${selector}:off`]);
-			expect(normalize(hub.render(220))).toContain(`↳ fallback: ${selector}:off`);
+			expect(normalize(hub.render(220))).toContain(`fallback default: ${selector}:off`);
 		});
 
 		test("t on a suffixed fallback entry clears back to inherit", () => {
@@ -1887,7 +1887,7 @@ describe("ModelHub", () => {
 
 			enterRolesView(hub);
 			hub.handleInput(DOWN); // default → its fallback entry
-			expect(normalize(hub.render(220))).toContain(`↳ fallback: ${selector}:off`);
+			expect(normalize(hub.render(220))).toContain(`fallback default: ${selector}:off`);
 
 			hub.handleInput("t");
 			hub.handleInput(LEFT); // off → inherit
@@ -1904,13 +1904,13 @@ describe("ModelHub", () => {
 
 			enterRolesView(hub);
 			hub.handleInput(DOWN); // default → its fallback entry
-			expect(normalize(hub.render(220))).toContain(`↳ fallback: ${routed}`);
+			expect(normalize(hub.render(220))).toContain(`fallback default: ${routed}`);
 
 			hub.handleInput("t");
 			hub.handleInput("\x1b[C"); // inherit → off
 			hub.handleInput("\n");
 			expect(onFallbackChainChange).toHaveBeenLastCalledWith("default", [`${routed}:off`]);
-			expect(normalize(hub.render(220))).toContain(`↳ fallback: ${routed}:off`);
+			expect(normalize(hub.render(220))).toContain(`fallback default: ${routed}:off`);
 		});
 
 		test("t on a routed+suffixed entry clears back to the bare route", () => {
@@ -1935,7 +1935,7 @@ describe("ModelHub", () => {
 
 			enterRolesView(hub);
 			hub.handleInput(DOWN); // default → its wildcard entry
-			expect(normalize(hub.render(220))).toContain("↳ fallback: test/*");
+			expect(normalize(hub.render(220))).toContain("fallback default: test/*");
 			expect(footerLine(hub.render(220))).not.toContain("t thinking");
 
 			hub.handleInput("t"); // inert: no strip, no chain write
@@ -1951,7 +1951,7 @@ describe("ModelHub", () => {
 
 			enterRolesView(hub);
 			hub.handleInput(DOWN); // default → its fallback entry
-			expect(normalize(hub.render(220))).toContain(`↳ fallback: ${selector}`);
+			expect(normalize(hub.render(220))).toContain(`fallback default: ${selector}`);
 
 			hub.handleInput("t");
 			hub.handleInput("\x1b[C"); // inherit → off
@@ -1990,7 +1990,7 @@ describe("ModelHub", () => {
 
 			enterRolesView(hub);
 			hub.handleInput(DOWN); // default → its fallback entry
-			expect(normalize(hub.render(220))).toContain("↳ fallback: OpenAI/GPT-5.5");
+			expect(normalize(hub.render(220))).toContain("fallback default: OpenAI/GPT-5.5");
 			expect(footerLine(hub.render(220))).toContain("t thinking");
 
 			hub.handleInput("t");

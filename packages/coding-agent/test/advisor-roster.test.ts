@@ -34,6 +34,7 @@ import {
 	notifyAdvisorRosterUnavailable,
 	type AdvisorRosterHost,
 	buildAdvisorRosterRequest,
+	filterCatalogByRoles,
 	collectAdvisorRosterSignals,
 	deliverAdvisorBoundary,
 	detectRiskMarkers,
@@ -132,7 +133,6 @@ function rosterAnswers(
 	for (const id of Object.keys(request.questions)) {
 		if (id === "expiry") answers.expiry = "task-end";
 		else if (id.startsWith("cadence_")) answers[id] = cadence[id.slice("cadence_".length)] ?? "none";
-		else if (id.startsWith("model_")) answers[id] = "inherit";
 		else if (id.startsWith("effort_")) answers[id] = "inherit";
 	}
 	return { ...answers, ...overrides };
@@ -183,10 +183,9 @@ function createHost(
 		onCall?.(request);
 	});
 	const host: AdvisorRosterHost = {
-		settings: Settings.isolated({ "advisor.enabled": true }),
+		settings: rosterSettings(),
 		registry: new ModelRegistry(createInMemoryAuthStorage()),
 		sessionModel: () => undefined,
-		availableModels: () => [],
 		isEnabled: () => true,
 		agentDir: () => "/nonexistent-agent-dir",
 		getMessages: () => messages,
@@ -209,37 +208,38 @@ function createHost(
 	return { host, applied, judgeCalls, messages, turnCount };
 }
 
+function rosterSettings(overrides: Record<string, unknown> = {}): Settings {
+	const modelRoles = Object.fromEntries(CATALOG.map(entry => [`advisor-${entry.slug}`, "@advisor"]));
+	return Settings.isolated({ "advisor.enabled": true, modelRoles, ...overrides });
+}
+
 describe("advisor roster typed judge contract", () => {
-	it("round-trips cadence, model, effort, and expiry through the typed request", () => {
-		const built = buildAdvisorRosterRequest({
-			boundary: "task-start",
-			task: "Harden the auth token rotation",
-			phase: "Phase 1",
-			catalog: CATALOG,
-			manual: MANUAL,
-			modelSelectors: ["anthropic/claude-sonnet-4-5"],
-			changedPaths: ["src/auth/token.ts"],
-			riskMarkers: ["auth/security"],
-			previousFindings: [],
-			complexity: { turns: 1, toolCalls: 0, changedPaths: 1, corrections: 0, solutionReached: false },
-			askExpiry: true,
-		});
+	const baseInput = {
+		boundary: "task-start",
+		task: "Harden the auth token rotation",
+		phase: "Phase 1",
+		catalog: CATALOG,
+		manual: MANUAL,
+		changedPaths: ["src/auth/token.ts"],
+		riskMarkers: ["auth/security"],
+		previousFindings: [],
+		complexity: { turns: 1, toolCalls: 0, changedPaths: 1, corrections: 0, solutionReached: false },
+		askExpiry: true,
+	} as const;
+
+	it("round-trips cadence, effort, and expiry through the typed request without a model question", () => {
+		const built = buildAdvisorRosterRequest(baseInput);
 		if (!built) throw new Error("expected a request");
-		expect(Object.keys(built.request.questions)).toEqual(
-			expect.arrayContaining(["cadence_coach", "model_coach", "effort_coach", "expiry"]),
-		);
+		const ids = Object.keys(built.questions);
+		expect(ids).toEqual(expect.arrayContaining(["cadence_coach", "effort_coach", "expiry"]));
+		expect(ids.some(id => id.startsWith("model_"))).toBe(false);
+		expect(built.state).not.toHaveProperty("modelChoices");
 		const answers = answerMap(
-			rosterAnswers(built.request, { coach: "agent-end", critic: "turn-2" }, { effort_critic: "high" }),
+			rosterAnswers(built, { coach: "agent-end", critic: "turn-2" }, { effort_critic: "high" }),
 		);
 		answers.expiry = choice("phase-end");
 		const selections = parseAdvisorRosterAnswers(
-			{
-				catalog: CATALOG,
-				manual: MANUAL,
-				modelChoices: built.modelChoices,
-				defaultExpiry: "task-end",
-				askExpiry: true,
-			},
+			{ catalog: CATALOG, manual: MANUAL, defaultExpiry: "task-end", askExpiry: true },
 			answers,
 		);
 		expect(selections).toEqual([
@@ -266,17 +266,52 @@ describe("advisor roster typed judge contract", () => {
 		expect(configs[1]?.model).toBe("@advisor-critic:high");
 	});
 
-	it("rejects unknown slugs, invalid cadence/model/interval, and falls back to the manual roster", () => {
+	it("takes a persona without a manual entry from its preset role, never from the judge", () => {
 		const parse = (choices: Record<string, string>) =>
 			parseAdvisorRosterAnswers(
-				{
-					catalog: CATALOG,
-					manual: MANUAL,
-					modelChoices: ["anthropic/claude-sonnet-4-5"],
-					defaultExpiry: "task-end",
-					askExpiry: false,
-					validateModel: () => true,
-				},
+				{ catalog: CATALOG, manual: [], defaultExpiry: "task-end", askExpiry: false },
+				answerMap(choices),
+			);
+		const base = { cadence_coach: "none", cadence_critic: "none", cadence_security: "agent-end" };
+		const [inherit] = parse(base);
+		expect(inherit?.model).toBeUndefined();
+		expect(selectionsToAdvisorConfigs(CATALOG, [], [inherit!])[0]?.model).toBe("@advisor-security");
+		const [high] = parse({ ...base, effort_security: "high" });
+		expect(high?.model).toBe("@advisor-security:high");
+		// A stray model answer is not a question we asked and cannot steer the selection.
+		const [stray] = parse({ ...base, model_security: "anthropic/claude-opus-4-5" });
+		expect(stray?.model).toBeUndefined();
+	});
+
+	it("offers the judge only personas whose advisor role the preset defines", () => {
+		const defined = new Set(["advisor-coach", "advisor-critic"]);
+		const scoped = filterCatalogByRoles(CATALOG, role => defined.has(role));
+		expect(scoped.map(entry => entry.slug)).toEqual(["coach", "critic"]);
+		const built = buildAdvisorRosterRequest({ ...baseInput, catalog: scoped });
+		if (!built) throw new Error("expected a request");
+		const ids = Object.keys(built.questions);
+		expect(ids.filter(id => id.startsWith("cadence_")).sort()).toEqual(["cadence_coach", "cadence_critic"]);
+		expect(ids.some(id => id.startsWith("model_"))).toBe(false);
+		expect(JSON.stringify(built.state)).not.toContain('"slug":"security"');
+		// A numbered instance matches through its base slug.
+		const numbered: PersonaCatalogEntry = { ...CATALOG[1]!, slug: "critic-2" };
+		expect(filterCatalogByRoles([numbered], role => role === "advisor-critic")).toEqual([numbered]);
+		expect(filterCatalogByRoles(CATALOG, () => false)).toEqual([]);
+	});
+
+	it("keeps a persona without a preset role when a manual entry supplies its own model", () => {
+		const defined = new Set(["advisor-coach"]);
+		const manual: AdvisorConfig[] = [{ name: "Security", model: "anthropic/claude-sonnet-4-5" }];
+		const scoped = filterCatalogByRoles(CATALOG, role => defined.has(role), manual);
+		expect(scoped.map(entry => entry.slug)).toEqual(["coach", "security"]);
+		const withoutModel = filterCatalogByRoles(CATALOG, role => defined.has(role), [{ name: "Security" }]);
+		expect(withoutModel.map(entry => entry.slug)).toEqual(["coach"]);
+	});
+
+	it("rejects unknown slugs, invalid cadence/effort/interval", () => {
+		const parse = (choices: Record<string, string>) =>
+			parseAdvisorRosterAnswers(
+				{ catalog: CATALOG, manual: MANUAL, defaultExpiry: "task-end", askExpiry: false },
 				answerMap(choices),
 			);
 		const valid = {
@@ -286,10 +321,7 @@ describe("advisor roster typed judge contract", () => {
 		};
 		expect(() => parse({ ...valid, cadence_ghost: "agent-end" })).toThrow(AdvisorRosterError);
 		expect(() => parse({ ...valid, cadence_critic: "turn-0" })).toThrow(AdvisorRosterError);
-		expect(() => parse({ ...valid, cadence_critic: "agent-end", model_critic: "ghost/model" })).toThrow(
-			AdvisorRosterError,
-		);
-		expect(() => parse({ ...valid, cadence_critic: "agent-end", model_critic: "@missing-role" })).toThrow(
+		expect(() => parse({ ...valid, cadence_critic: "agent-end", effort_critic: "turbo" })).toThrow(
 			AdvisorRosterError,
 		);
 		expect(() =>
@@ -370,17 +402,13 @@ describe("advisor roster coordinator", () => {
 		fs.writeFileSync(watchdog, "advisors:\n  - name: Session coach\n", "utf8");
 		try {
 			const { host, applied } = createHost(CATALOG, MANUAL, request =>
-				rosterAnswers(
-					request,
-					{ coach: "agent-end", security: "turn-1" },
-					{ effort_security: "high", model_coach: "inherit" },
-				),
+				rosterAnswers(request, { coach: "agent-end", security: "turn-1" }, { effort_security: "high" }),
 			);
 			const coordinator = new AdvisorRosterCoordinator(host);
 			await coordinator.beginTask("ship the security fix");
 			const configs = applied[0]?.configs ?? [];
 			expect(configs.map(config => config.name)).toEqual(["Session coach", "Security reviewer"]);
-			expect(configs[1]?.model).toBe("@advisor:high");
+			expect(configs[1]?.model).toBe("@advisor-security:high");
 			expect(configs[0]?.reviewMode).toBe("agent-end");
 			// The coordinator never writes the manual config file.
 			expect(fs.readFileSync(watchdog, "utf8")).toBe("advisors:\n  - name: Session coach\n");
@@ -1123,7 +1151,6 @@ describe("advisor roster final fallback and merge windows", () => {
 			settings: live.settings,
 			registry: live.modelRegistry,
 			sessionModel: () => live.model,
-			availableModels: () => live.modelRegistry.getAvailable(),
 			isEnabled: () => true,
 			agentDir: () => "/nonexistent-agent-dir",
 			getMessages: () => live.agent.state.messages,
@@ -1446,6 +1473,7 @@ describe("advisor roster queued follow-up tasks", () => {
 			"todo.enabled": false,
 		});
 		settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		settings.setModelRole("advisor-security", "@advisor");
 		const primary = createMockModel({
 			provider: "anthropic",
 			responses: [{ content: ["first complete"], delayMs: 150 }],
@@ -1545,6 +1573,7 @@ describe("advisor roster queued follow-up tasks", () => {
 			"todo.enabled": false,
 		});
 		settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		settings.setModelRole("advisor-security", "@advisor");
 		const primary = createMockModel({ provider: "anthropic", responses: [{ content: ["done"] }] });
 		const advisor = createMockModel({ provider: "anthropic", responses: [{ content: ["reviewed"] }] });
 		session = new AgentSession({
@@ -1609,6 +1638,7 @@ describe("advisor roster queued follow-up tasks", () => {
 			"todo.enabled": false,
 		});
 		settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		settings.setModelRole("advisor-security", "@advisor");
 		const primary = createMockModel({ provider: "anthropic", responses: [{ content: ["done"] }] });
 		const advisor = createMockModel({ provider: "anthropic", responses: [{ content: ["reviewed"] }] });
 		session = new AgentSession({
@@ -1678,7 +1708,7 @@ describe("advisor roster exhaustion, retry, and notifier", () => {
 
 	function hostWith(script: Step[], settings: Record<string, unknown> = {}, onCall?: () => void) {
 		const made = createHost(CATALOG, MANUAL, () => ({}));
-		made.host.settings = Settings.isolated({ "advisor.enabled": true, ...settings });
+		made.host.settings = rosterSettings(settings);
 		const judge = scriptedJudge(script, onCall ? () => onCall() : undefined);
 		made.host.createJudge = () => judge;
 		return made;
@@ -1808,8 +1838,7 @@ describe("advisor roster exhaustion, retry, and notifier", () => {
 			},
 		};
 		const made = createHost(CATALOG, MANUAL, () => ({}));
-		made.host.settings = Settings.isolated({
-			"advisor.enabled": true,
+		made.host.settings = rosterSettings({
 			"advisor.rosterFailureNotifyCommand": ["true"],
 		});
 		made.host.createJudge = () => judge;
@@ -1945,7 +1974,7 @@ describe("advisor roster production judge wiring", () => {
 		made.host.settings = Settings.isolated({
 			"advisor.enabled": true,
 			"advisor.rosterCandidateTimeoutMs": 200,
-			modelRoles: { judge: "openrouter/judge-primary" },
+			modelRoles: { judge: "openrouter/judge-primary", "advisor-coach": "@advisor" },
 			"retry.fallbackChains": { judge: ["openrouter/judge-backup"] },
 		});
 		delete made.host.createJudge;

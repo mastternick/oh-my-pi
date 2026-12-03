@@ -181,9 +181,10 @@ function openRoles(key: (data: string) => void): void {
 }
 
 /** Press DOWN until the nav cursor sits on a rendered line that contains `needle`. */
-function moveCursorTo(hub: HubHarness, needle: string): void {
+function moveCursorTo(hub: HubHarness, needle: string | RegExp): void {
 	for (let i = 0; i < 40; i++) {
-		if (hub.lines().some(l => l.includes(needle) && l.includes(theme.nav.cursor))) return;
+		const onRow = (l: string) => (typeof needle === "string" ? l.includes(needle) : needle.test(l));
+		if (hub.lines().some(l => onRow(l) && l.includes(theme.nav.cursor))) return;
 		hub.key(DOWN);
 	}
 	throw new Error(`cursor never reached a row containing "${needle}"`);
@@ -210,9 +211,9 @@ describe("mcp roles nest under mcp", () => {
 		const hub = createHub(setup);
 		openRoles(hub.key);
 		const lines = hub.lines();
-		const mcpAt = lines.findIndex(l => /\bmcp\b/.test(l) && !l.includes("↳"));
-		const lifeosAt = lines.findIndex(l => l.includes("↳") && l.includes("lifeos:"));
-		const trelloAt = lines.findIndex(l => l.includes("↳") && l.includes("trello:"));
+		const mcpAt = lines.findIndex(l => /\bmcp\b/.test(l) && !/[├└]/.test(l));
+		const lifeosAt = lines.findIndex(l => /[├└] lifeos:/.test(l));
+		const trelloAt = lines.findIndex(l => /[├└] trello:/.test(l));
 		expect(mcpAt).toBeGreaterThanOrEqual(0);
 		expect(lifeosAt).toBeGreaterThan(mcpAt);
 		expect(trelloAt).toBeGreaterThan(lifeosAt);
@@ -227,7 +228,7 @@ describe("mcp roles nest under mcp", () => {
 	test("x on a child persists @mcp through the role callback", () => {
 		const hub = createHub(setup);
 		openRoles(hub.key);
-		moveCursorTo(hub, "↳");
+		moveCursorTo(hub, /[├└]/);
 		hub.key("x");
 		expect(hub.assigned).toContain("mcp-lifeos:@mcp");
 	});
@@ -238,7 +239,7 @@ describe("mcp roles nest under mcp", () => {
 			knownRoleIds: ["mcp", "mcp-lifeos"],
 		});
 		openRoles(hub.key);
-		moveCursorTo(hub, "↳ lifeos:");
+		moveCursorTo(hub, /[├└] lifeos:/);
 		hub.key(ENTER);
 		hub.pick("anthropic/claude-sonnet");
 		expect(hub.assigned).toEqual(["mcp-lifeos:anthropic/claude-sonnet"]);
@@ -250,7 +251,7 @@ describe("mcp roles nest under mcp", () => {
 			knownRoleIds: ["mcp", "mcp-lifeos"],
 		});
 		openRoles(hub.key);
-		moveCursorTo(hub, "↳ lifeos:");
+		moveCursorTo(hub, /[├└] lifeos:/);
 		hub.key(ENTER);
 		hub.pick("openai/gpt-mini");
 		expect(hub.assigned).toEqual(["mcp-lifeos:openai/gpt-mini"]);
@@ -300,7 +301,7 @@ describe("mcp roles nest under mcp", () => {
 		const hub = createHub({ roles: { "mcp-lifeos": "@mcp" }, knownRoleIds: ["mcp-lifeos"] });
 		openRoles(hub.key);
 		expect(hub.body()).toContain("mcp-lifeos");
-		expect(hub.body()).not.toContain("↳");
+		expect(hub.body()).not.toMatch(/[├└] \w+: /);
 	});
 
 	test("with mcp hidden, mcp-* roles render at the top level", () => {
@@ -311,20 +312,20 @@ describe("mcp roles nest under mcp", () => {
 		});
 		openRoles(hub.key);
 		expect(hub.body()).toContain("mcp-lifeos");
-		expect(hub.body()).not.toContain("↳");
+		expect(hub.body()).not.toMatch(/[├└] \w+: /);
 	});
 
 	test("mcp and its children offer no compactor or compaction-limit key, and c and k change nothing", () => {
 		const hub = createHub(setup);
 		openRoles(hub.key);
-		for (const needle of ["mcp", "↳ lifeos:"]) {
+		for (const needle of ["mcp", /[├└] lifeos:/]) {
 			moveCursorTo(hub, needle);
 			expect(footer(hub)).not.toContain("compactor");
 			expect(footer(hub)).not.toContain("compaction limit");
 			hub.key("c");
 			hub.key("k");
 		}
-		expect(hub.body()).not.toContain("compaction:");
+		expect(hub.body()).not.toMatch(/compaction \S+:/);
 		expect(hub.compactionCalls).toEqual([]);
 		expect(hub.assigned).toEqual([]);
 	});
@@ -336,7 +337,7 @@ describe("mcp roles nest under mcp", () => {
 			compactionModels: { "anthropic/claude-sonnet": "openai/gpt-mini" },
 		});
 		openRoles(hub.key);
-		expect(hub.body()).toContain("compaction:");
+		expect(hub.body()).toMatch(/compaction default:/);
 		moveCursorTo(hub, "default");
 		expect(footer(hub)).toContain("compactor");
 	});
@@ -368,7 +369,7 @@ describe("mcp roles nest under mcp", () => {
 	test("with mcp assigned, a child's footer offers the x inherit hint", () => {
 		const hub = createHub(setup);
 		openRoles(hub.key);
-		moveCursorTo(hub, "↳ lifeos:");
+		moveCursorTo(hub, /[├└] lifeos:/);
 		expect(footer(hub)).toContain("use mcp");
 	});
 
@@ -379,7 +380,7 @@ describe("mcp roles nest under mcp", () => {
 			unresolvedRoles: ["mcp"],
 		});
 		openRoles(hub.key);
-		moveCursorTo(hub, "↳ lifeos:");
+		moveCursorTo(hub, /[├└] lifeos:/);
 		expect(footer(hub)).toContain("assign");
 		expect(footer(hub)).not.toContain("use mcp");
 	});
@@ -393,7 +394,7 @@ describe("e on mcp children is inert even when onEditChildRole is wired", () => 
 			childEdit: true,
 		});
 		openRoles(hub.key);
-		moveCursorTo(hub, "↳ lifeos:");
+		moveCursorTo(hub, /[├└] lifeos:/);
 		expect(footer(hub)).not.toContain("edit");
 		expect((hub.describe().actions ?? []).map(action => action.label)).not.toContain("Edit");
 		hub.key("e");

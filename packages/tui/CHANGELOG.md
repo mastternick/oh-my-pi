@@ -4,6 +4,7 @@
 
 ### Added
 
+- Advisor configuration shows resolved `@`-imported instructions with a file link, and `f` edits the referenced file.
 - Added a Roles-view compaction sub-row under each role and fallback model (`↳ compaction: <selector>`, or `(itself)`), with `m` to pick its compactor and `x` to clear it, through the new `ModelHubSource.compactionModels` and `ModelHubCallbacks.onCompactionModelChange` hooks.
 
 ## [19.0.0] - 2026-11-18

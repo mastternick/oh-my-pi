@@ -128,6 +128,7 @@ import { renderUsageReports } from "./command-controller";
 import type { SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 
 import { cfgAdvisorSyncBacklog } from "../../advisor/settings";
+import { createAdvisorInstructionFiles } from "../../advisor/instruction-files";
 import { cfgBranchSummaryEnabled, cfgCompactionModels } from "../../session/context-settings";
 import { cfgCycleOrder, cfgDisabledProviders, cfgModelRoleStorage } from "../../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgSessionWorktreeScope } from "../../session/settings";
@@ -529,6 +530,15 @@ export class SelectorController {
 					const command = getEditorCommand();
 					return command ? openInEditor(command, text) : Promise.resolve(null);
 				},
+				...createAdvisorInstructionFiles(
+					dirs,
+					(text, options) => {
+						const command = getEditorCommand();
+						if (!command) throw new Error("No editor configured: set $VISUAL or $EDITOR.");
+						return openInEditor(command, text, options);
+					},
+					() => Boolean(getEditorCommand()),
+				),
 				scopedModels: this.ctx.session.scopedModels,
 				availableToolNames: this.ctx.session.getAdvisorAvailableToolNames(),
 				syncBacklog: cfgAdvisorSyncBacklog.get(this.ctx.settings),

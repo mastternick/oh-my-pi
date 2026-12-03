@@ -133,9 +133,25 @@ async function expandLine(
 	chain: readonly string[],
 	budget: { remaining: number },
 ): Promise<string> {
-	if (!line.includes("@")) return line;
+	const matches = findLineImports(line);
+	if (matches.length === 0) return line;
 
+	const parts: string[] = [];
+	let cursor = 0;
+	for (const m of matches) {
+		parts.push(line.slice(cursor, m.start));
+		const expanded = await resolveAndExpand(m.importPath, baseDir, depth, maxDepth, home, chain, budget);
+		parts.push(expanded ?? line.slice(m.start, m.end));
+		cursor = m.end;
+	}
+	parts.push(line.slice(cursor));
+	return parts.join("");
+}
+
+/** Candidate `@import` tokens on one line, with their span and unescaped path. */
+function findLineImports(line: string): Array<{ start: number; end: number; importPath: string }> {
 	const matches: Array<{ start: number; end: number; importPath: string }> = [];
+	if (!line.includes("@")) return matches;
 	for (const m of line.matchAll(AT_IMPORT_REGEX)) {
 		const matchIndex = m.index ?? 0;
 		const leading = m[1];
@@ -152,19 +168,42 @@ async function expandLine(
 			importPath: trimmedToken.replace(/\\ /g, " "),
 		});
 	}
+	return matches;
+}
 
-	if (matches.length === 0) return line;
+/** One direct `@import` found in a document: the token as written, its absolute path, and whether the file reads. */
+export interface AtImportRef {
+	ref: string;
+	path: string;
+	exists: boolean;
+}
 
-	const parts: string[] = [];
-	let cursor = 0;
-	for (const m of matches) {
-		parts.push(line.slice(cursor, m.start));
-		const expanded = await resolveAndExpand(m.importPath, baseDir, depth, maxDepth, home, chain, budget);
-		parts.push(expanded ?? line.slice(m.start, m.end));
-		cursor = m.end;
+/**
+ * The direct (non-recursive) `@import` references of `content`, resolved the
+ * way {@link expandAtImports} resolves them against `filePath`'s directory.
+ * Each file is listed once, in order of first appearance.
+ */
+export async function collectAtImportRefs(
+	content: string,
+	filePath: string,
+	options: Pick<ExpandAtImportsOptions, "home"> = {},
+): Promise<AtImportRef[]> {
+	const home = options.home ?? os.homedir();
+	const baseDir = path.dirname(path.resolve(filePath));
+	const refs: AtImportRef[] = [];
+	const seen = new Set<string>();
+	for (const segment of splitMarkdownSegments(content)) {
+		if (segment.kind === "code") continue;
+		for (const line of segment.text.split("\n")) {
+			for (const m of findLineImports(line)) {
+				const resolved = resolveImportPath(m.importPath, baseDir, home);
+				if (seen.has(resolved)) continue;
+				seen.add(resolved);
+				refs.push({ ref: line.slice(m.start, m.end), path: resolved, exists: await Bun.file(resolved).exists() });
+			}
+		}
 	}
-	parts.push(line.slice(cursor));
-	return parts.join("");
+	return refs;
 }
 
 async function resolveAndExpand(

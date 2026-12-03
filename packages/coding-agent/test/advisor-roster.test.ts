@@ -1151,7 +1151,6 @@ describe("advisor roster final fallback and merge windows", () => {
 			settings: live.settings,
 			registry: live.modelRegistry,
 			sessionModel: () => live.model,
-			availableModels: () => live.modelRegistry.getAvailable(),
 			isEnabled: () => true,
 			agentDir: () => "/nonexistent-agent-dir",
 			getMessages: () => live.agent.state.messages,

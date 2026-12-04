@@ -17,6 +17,7 @@ import {
 	getRequestDetails,
 	getTimeRangeConfig,
 	getToolDashboardStats,
+	parseTimeRange,
 } from "./aggregator";
 import { initDb } from "./db";
 import { decodeEmbeddedClientArchive, hasEmbeddedClientArchive } from "./embedded-client";
@@ -51,7 +52,7 @@ import {
 	traceFingerprintForEtag,
 	TracePathError,
 } from "./trace";
-import { getWorkflowStats, parseWorkflowWindow } from "./workflow-aggregator";
+import { getWorkflowStats, parseWorkflowCompare, WorkflowRequestError } from "./workflow-aggregator";
 
 const CLIENT_DIR = path.join(import.meta.dir, "client");
 const STATIC_DIR = path.join(import.meta.dir, "..", "dist", "client");
@@ -282,9 +283,20 @@ export async function handleApi(req: Request): Promise<Response> {
 	}
 
 	if (path === "/api/stats/workflow") {
-		const window = parseWorkflowWindow(url.searchParams.get("window"));
-		if (window === null) return Response.json({ error: "window must be one of 7d, 30d, 90d" }, { status: 400 });
-		return Response.json(await getWorkflowStats(window));
+		const workflowRange = parseTimeRange(url.searchParams.get("range"));
+		if (workflowRange === null) {
+			return Response.json({ error: "range must be one of 1h, 24h, 7d, 30d, 90d, all" }, { status: 400 });
+		}
+		const compare = parseWorkflowCompare(url.searchParams.get("compare"));
+		if (compare === null) {
+			return Response.json({ error: "compare must be off, previous or a YYYY-MM-DD date" }, { status: 400 });
+		}
+		try {
+			return Response.json(await getWorkflowStats(workflowRange, compare));
+		} catch (error) {
+			if (error instanceof WorkflowRequestError) return Response.json({ error: error.message }, { status: 400 });
+			throw error;
+		}
 	}
 
 	if (path === "/api/stats/provider-windows") {

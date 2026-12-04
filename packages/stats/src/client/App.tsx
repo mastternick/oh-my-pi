@@ -29,7 +29,7 @@ export default function App() {
 }
 
 function Dashboard() {
-	const { section, setSection, range, setRange, session, setSession } = useHashRoute();
+	const { section, setSection, range, setRange, session, setSession, cmp, setCmp, replaceCmp } = useHashRoute();
 	const [selectedRequestId, setSelectedRequestId] = useState<number | null>(null);
 	// Stable identity so the drawer's effects don't tear down on every render.
 	const closeDrawer = useCallback(() => setSelectedRequestId(null), []);
@@ -63,7 +63,9 @@ function Dashboard() {
 			case "projects":
 				return <ProjectsRoute active={active} range={range} />;
 			case "workflow":
-				return <WorkflowRoute active={active} />;
+				return (
+					<WorkflowRoute active={active} range={range} cmp={cmp} onCmpChange={setCmp} onCmpClamp={replaceCmp} />
+				);
 			case "gain":
 				return <GainRoute active={active} range={range} />;
 			case "spotlight":

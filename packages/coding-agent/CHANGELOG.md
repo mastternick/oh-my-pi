@@ -4,6 +4,8 @@
 
 ### Added
 
+- At a terminal boundary a `strict` advisor that holds unreviewed turns now gets one forced final review when the run used a mutating tool (`edit`, `write`, `ast_edit`, `bash`, `eval`) and the boundary is off its `reviewInterval`; read-only runs and boundaries already on the interval pay no extra review.
+- A review an awaited advisor never delivered during the terminal-boundary wait (quota-exhausted, halted, or its batch dropped after failed retries) is shown as a visible `review NOT_RUN (<advisor>: <reason>)` advisor card. It is never read as approval and never wakes the primary for a continuation.
 - Advisor configuration shows resolved `@`-imported instructions with a file link, and `f` edits the referenced file.
 - The Session Coach retrospective is guaranteed at the final advisor-roster boundary: when the preset-scoped catalog contains `coach` and the judge did not select it, it is added as an agent-end advisor (interval 1, model as for an `inherit` answer) and counted in the dispatch; every other advisor keeps the judge's choice, so a zero-advisor verdict still suspends the rest, and a catalog without `coach` forces nothing.
 - The `/models` Roles view shows an advisor child's thinking level in the right-hand column instead of a `:level` suffix, and gives each pinned child a `compaction <child>:` row plus `compaction fallback <child>:` rows under its fallbacks (`c` sets the compactor); `mcp` children keep no compaction row.

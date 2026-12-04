@@ -257,6 +257,48 @@ const ADVISOR_BOUNDARY_GUIDANCE = advisorBoundaryGuidance.trim();
 const ADVISOR_BOUNDARY_GUIDANCE_TURNS = 50;
 
 /**
+ * Tools whose use makes a run worth a final review even when the review cadence
+ * skipped its terminal boundary (see the `strict` forced final review in
+ * {@link SessionAdvisors.onPrimaryTurnEnd}). Read-only runs never qualify.
+ */
+const ADVISOR_MUTATING_TOOL_NAMES: Record<string, true> = {
+	edit: true,
+	write: true,
+	ast_edit: true,
+	bash: true,
+	eval: true,
+};
+
+/** Whether the run that started at the last genuine user message called a mutating tool. */
+function runUsedMutatingTools(messages: readonly AgentMessage[]): boolean {
+	const start = lastPrimaryUserMessage(messages);
+	for (let index = start ? messages.lastIndexOf(start) + 1 : 0; index < messages.length; index++) {
+		const message = messages[index]!;
+		if (message.role !== "assistant") continue;
+		for (const block of message.content) {
+			if (block.type === "toolCall" && ADVISOR_MUTATING_TOOL_NAMES[block.name]) return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Why an awaited review was not delivered, or `undefined` when the advisor is
+ * not in a failed state. Reported: quota exhaustion, a halt, and a batch the
+ * runtime dropped after a failure since `abandonedBefore` (retry budget spent
+ * or a non-retriable failure). Never reported: a transient failure the runtime
+ * is still retrying, disposal, rebuilds, session transitions, resets and
+ * supersedes — none of them is a review failure.
+ */
+function advisorReviewNotRunReason(runtime: AdvisorRuntime, abandonedBefore: number): string | undefined {
+	if (runtime.disposed) return undefined;
+	if (runtime.quotaExhausted) return "quota exhausted";
+	if (runtime.halted) return "halted after repeated failures";
+	if (runtime.abandonedBatches > abandonedBefore) return "review failed";
+	return undefined;
+}
+
+/**
  * Last genuine user-turn initiator in the transcript. Agent-attributed
  * injections (steers, asides, internal notices) never count, so an advisor
  * continuation stays attributed to the advisor until fresh user input arrives.
@@ -673,6 +715,8 @@ export class SessionAdvisors {
 	 * simultaneous notes never force N separate cards or continuation turns.
 	 */
 	#advisorBoundaryNotes: AdvisorNote[] = [];
+	/** Advisors with a {@link #reportLateNotRun} follower in flight: overlapping boundaries share one, so one dropped batch yields one card. */
+	#lateNotRunPending = new Set<ActiveAdvisor>();
 	/** Primary-turn count when the staleness header last shipped; `undefined`
 	 *  until the first merged delivery. Gates {@link ADVISOR_BOUNDARY_GUIDANCE}
 	 *  to at most once per {@link ADVISOR_BOUNDARY_GUIDANCE_TURNS} turns. */
@@ -727,6 +771,10 @@ export class SessionAdvisors {
 		// final, so non-blocker notes must preserve instead of steering a fresh
 		// turn against completed work.
 		this.#advisorTerminalBoundaryOpen = !this.#advisorPrimaryWillContinue;
+		// Reviews an awaited advisor never delivered (quota, halt, or a batch
+		// dropped after failure), reported as a visible NOT_RUN card once the boundary window closes.
+		const notRun: AdvisorNote[] = [];
+		const abandonedBefore = new Map<ActiveAdvisor, number>();
 		try {
 			this.#retuneAutoThinkingAdvisors();
 			if (!this.#advisorPrimaryWillContinue) {
@@ -756,6 +804,8 @@ export class SessionAdvisors {
 			const configuredInterval = cfgAdvisorReviewInterval.get(this.#host.settings);
 			const defaultReviewInterval =
 				Number.isFinite(configuredInterval) && configuredInterval >= 1 ? Math.trunc(configuredInterval) : 1;
+			const globalSyncBacklog = cfgAdvisorSyncBacklog.get(this.#host.settings);
+			let mutatingRun: boolean | undefined;
 			let scheduledAdvisors: ActiveAdvisor[] | undefined;
 			for (const advisor of this.#advisors) {
 				if (advisor.runtime.disposed) continue;
@@ -769,11 +819,21 @@ export class SessionAdvisors {
 				if (eligible) advisor.eligibleUpdates++;
 				const owed = advisorContinuation && terminalBoundary && advisor.reviewOwed;
 				if (terminalBoundary) advisor.reviewOwed = false;
-				const scheduled =
+				let scheduled =
 					owed || (eligible && advisor.eligibleUpdates % (advisor.reviewInterval ?? defaultReviewInterval) === 0);
+				// A terminal boundary off the review interval would ship the final
+				// unreviewed. A `strict` advisor holding eligible turns reviews once
+				// more, but only when the run mutated something (bash and eval count as
+				// mutating, deliberately; read-only tools pay nothing), and a boundary
+				// already on the interval adds no extra review.
+				if (!scheduled && eligible && terminalBoundary && (advisor.syncBacklog ?? globalSyncBacklog) === "strict") {
+					mutatingRun ??= runUsedMutatingTools(messages);
+					scheduled = mutatingRun;
+				}
 				if (scheduled) {
 					scheduledAdvisors ??= [];
 					scheduledAdvisors.push(advisor);
+					abandonedBefore.set(advisor, advisor.runtime.abandonedBatches);
 					advisor.pendingCoveredTurn = this.#advisorPrimaryTurnsCompleted;
 				}
 				try {
@@ -783,12 +843,35 @@ export class SessionAdvisors {
 				}
 			}
 			if (!scheduledAdvisors) return;
-			await Promise.all(this.#advisorCatchupWaits(scheduledAdvisors, signal));
+			const waits = this.#advisorCatchupWaits(scheduledAdvisors, signal);
+			const caughtUp = await Promise.all(waits.map(wait => wait.caughtUp));
+			if (terminalBoundary && !signal?.aborted && !this.#host.isDisposed()) {
+				for (const [index, wait] of waits.entries()) {
+					const { advisor } = wait;
+					if (!this.#advisors.includes(advisor)) continue;
+					const before = abandonedBefore.get(advisor) ?? 0;
+					const reason = advisorReviewNotRunReason(advisor.runtime, before);
+					if (reason) {
+						notRun.push({ note: `review NOT_RUN (${advisor.name}: ${reason})`, advisor: advisor.name });
+					} else if (!caughtUp[index] && advisor.runtime.failing) {
+						// The wait releases at the first failure so the primary never parks
+						// on a failing advisor, but the runtime is still retrying. Report
+						// the outcome later, only if the batch ends up dropped.
+						if (!this.#lateNotRunPending.has(advisor)) {
+							this.#lateNotRunPending.add(advisor);
+							void this.#reportLateNotRun(advisor, before);
+						}
+					}
+				}
+			}
 		} finally {
 			this.#advisorTerminalBoundaryOpen = false;
 			// Window closed: deliver everything buffered during flush + catch-up
 			// wait as one merged message (one steer at most, else one card).
 			this.#flushAdvisorBoundaryNotes();
+			// A missing review is reported, never read as approval, and never wakes
+			// the primary: it preserves as a card whatever `advisor.continueSeverity` is.
+			if (notRun.length > 0) this.#deliverAdvisorBatch(notRun, formatAdvisorBatchContent(notRun), false);
 			// The merge window covers only this callback. With advisor.syncBacklog
 			// off the review drain can still emit after it returns; those late notes
 			// deliver individually through #routeAdvice, and `#terminalUnwindActive`
@@ -796,6 +879,26 @@ export class SessionAdvisors {
 			// keeps them from steering finished work — only a note at or above
 			// `advisor.continueSeverity` may still request a continuation.
 			if (!terminalBoundary) this.#terminalUnwindActive = false;
+		}
+	}
+
+	/**
+	 * Follow a review whose strict boundary wait was released by its first
+	 * failure while the runtime kept retrying. Waits through that recovery (no
+	 * deadline; disposal, reset and halt still release it) and posts the NOT_RUN
+	 * card only if the batch was finally dropped or the advisor ended quota-paused
+	 * or halted. A retry that succeeds, disposal, rebuilds and resets post nothing.
+	 */
+	async #reportLateNotRun(advisor: ActiveAdvisor, abandonedBefore: number): Promise<void> {
+		try {
+			await advisor.runtime.waitForCatchup(undefined, 1, undefined, { waitThroughRecovery: true });
+			if (this.#host.isDisposed() || !this.#advisors.includes(advisor)) return;
+			const reason = advisorReviewNotRunReason(advisor.runtime, abandonedBefore);
+			if (!reason) return;
+			const notes: AdvisorNote[] = [{ note: `review NOT_RUN (${advisor.name}: ${reason})`, advisor: advisor.name }];
+			this.#deliverAdvisorBatch(notes, formatAdvisorBatchContent(notes), false);
+		} finally {
+			this.#lateNotRunPending.delete(advisor);
 		}
 	}
 
@@ -808,15 +911,21 @@ export class SessionAdvisors {
 	 * (no wall-clock cap; abort, failure, quota, transition, and disposal still
 	 * release it) while an asynchronous turn reviewer never parks the primary.
 	 */
-	#advisorCatchupWaits(scheduled: readonly ActiveAdvisor[], signal?: AbortSignal): Promise<boolean>[] {
+	#advisorCatchupWaits(
+		scheduled: readonly ActiveAdvisor[],
+		signal?: AbortSignal,
+	): { advisor: ActiveAdvisor; caughtUp: Promise<boolean> }[] {
 		const globalSyncBacklog = cfgAdvisorSyncBacklog.get(this.#host.settings);
-		const waits: Promise<boolean>[] = [];
+		const waits: { advisor: ActiveAdvisor; caughtUp: Promise<boolean> }[] = [];
 		for (const advisor of scheduled) {
 			const syncBacklog = advisor.syncBacklog ?? globalSyncBacklog;
 			if (syncBacklog === "off") continue;
 			const strict = syncBacklog === "strict";
 			const threshold = strict ? 1 : Number.parseInt(syncBacklog, 10);
-			waits.push(advisor.runtime.waitForCatchup(strict ? undefined : 30_000, threshold, signal));
+			waits.push({
+				advisor,
+				caughtUp: advisor.runtime.waitForCatchup(strict ? undefined : 30_000, threshold, signal),
+			});
 		}
 		return waits;
 	}

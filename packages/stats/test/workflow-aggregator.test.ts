@@ -8,11 +8,15 @@ import {
 } from "@oh-my-pi/omp-stats/db";
 import type { AgentType, MessageStats, ToolCallStats } from "@oh-my-pi/omp-stats/types";
 import {
+	buildWorkflowDashboard,
 	buildWorkflowStats,
 	getWorkflowStats,
-	parseWorkflowWindow,
+	parseWorkflowCompare,
+	resolveWorkflowPeriods,
 	rootSessionId,
+	WorkflowRequestError,
 } from "@oh-my-pi/omp-stats/workflow-aggregator";
+import { parseTimeRange } from "@oh-my-pi/omp-stats/aggregator";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import * as path from "node:path";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
@@ -214,7 +218,8 @@ async function build(window: "7d" | "30d" | "90d") {
 	await initDb();
 	const db = currentDb();
 	if (!db) throw new Error("db not open");
-	return buildWorkflowStats(db, window, NOW, getSessionsDir());
+	const days = { "7d": 7, "30d": 30, "90d": 90 }[window];
+	return buildWorkflowStats(db, NOW - days * DAY_MS, NOW, getSessionsDir());
 }
 
 describe("workflow aggregation", () => {
@@ -385,13 +390,93 @@ describe("workflow aggregation", () => {
 				timestamp: Date.now(),
 			},
 		]);
-		const stats = await getWorkflowStats("7d");
-		expect(stats.window).toBe("7d");
+		const stats = await getWorkflowStats("7d", "off");
+		expect(stats.range).toBe("7d");
+		expect(stats.comparison).toBeNull();
 		expect(stats.totals.cost).toBe(1);
+		await expect(getWorkflowStats("all", "previous")).rejects.toBeInstanceOf(WorkflowRequestError);
+	});
 
-		expect(parseWorkflowWindow(null)).toBe("7d");
-		expect(parseWorkflowWindow("90d")).toBe("90d");
-		expect(parseWorkflowWindow("1y")).toBeNull();
-		expect(parseWorkflowWindow("toString")).toBeNull();
+	it("rejects invalid range and compare values at the parser", () => {
+		expect(parseTimeRange(null)).toBe("24h");
+		expect(parseTimeRange("90d")).toBe("90d");
+		expect(parseTimeRange("1y")).toBeNull();
+		expect(parseTimeRange("toString")).toBeNull();
+		expect(parseWorkflowCompare(null)).toBe("off");
+		expect(parseWorkflowCompare("previous")).toBe("previous");
+		expect(parseWorkflowCompare("2026-11-20")).toBe("2026-11-20");
+		expect(parseWorkflowCompare("2026-02-30")).toBeNull();
+		expect(parseWorkflowCompare("yesterday")).toBeNull();
+		expect(parseWorkflowCompare("toString")).toBeNull();
+	});
+
+	it("starts the all range at 0 and refuses a comparison for it", () => {
+		expect(resolveWorkflowPeriods("all", "off", NOW)).toEqual({ since: 0, until: NOW, comparison: null });
+		expect(() => resolveWorkflowPeriods("all", "previous", NOW)).toThrow(WorkflowRequestError);
+		expect(() => resolveWorkflowPeriods("all", "2026-11-01", NOW)).toThrow(WorkflowRequestError);
+	});
+
+	it("puts the previous window right before the current one, same length", () => {
+		const w = resolveWorkflowPeriods("7d", "previous", NOW);
+		expect(w.since).toBe(NOW - 7 * DAY_MS);
+		expect(w.comparison).toEqual({ mode: "previous", since: NOW - 14 * DAY_MS, until: NOW - 7 * DAY_MS - 1 });
+	});
+
+	it("starts a date window at local midnight and requires it to end before the current window", () => {
+		const w = resolveWorkflowPeriods("7d", "2026-11-01", NOW);
+		const start = new Date(2026, 10, 1).getTime();
+		expect(w.comparison).toEqual({ mode: "date", since: start, until: start + 7 * DAY_MS - 1 });
+		expect(() => resolveWorkflowPeriods("7d", "2026-11-30", NOW)).toThrow(WorkflowRequestError);
+	});
+
+	it("matches comparison rows by model and provider, without a nested comparison", async () => {
+		await initDb();
+		const db = currentDb();
+		if (!db) throw new Error("db not open");
+		const file = path.join(getSessionsDir(), "--p--", "cmp.jsonl");
+		const row = (entry: string, ageDays: number, provider: string, cost: number) =>
+			message({ file, entry, agent: "main", ageDays, model: "shared-model", provider, cost: [cost, 0, 0, 0] });
+		insertMessageStats([row("c1", 1, "prov-a", 1), row("p1", 8, "prov-a", 2), row("p2", 8, "prov-b", 4)]);
+		const stats = buildWorkflowDashboard(db, "7d", "previous", NOW, getSessionsDir());
+		expect(stats.range).toBe("7d");
+		expect(stats.totals.cost).toBeCloseTo(1, 10);
+		expect(stats.comparison?.mode).toBe("previous");
+		const prev = stats.comparison?.stats;
+		expect(prev?.totals.cost).toBeCloseTo(6, 10);
+		expect(prev?.byModel.map(m => `${m.provider}/${m.key}:${m.cost}`).sort()).toEqual([
+			"prov-a/shared-model:2",
+			"prov-b/shared-model:4",
+		]);
+		expect(stats.byModel.map(m => `${m.provider}/${m.key}`)).toEqual(["prov-a/shared-model"]);
+		expect(prev && "comparison" in prev).toBe(false);
+	});
+
+	it("compares the current top tools against the comparison window's full counts, adding no comparison-only tools", async () => {
+		await initDb();
+		const db = currentDb();
+		if (!db) throw new Error("db not open");
+		const file = path.join(getSessionsDir(), "--p--", "tools.jsonl");
+		// 12 current tools (t00 busiest) plus one rarely used; "zz" is used only in the comparison window,
+		// and "t11" is outside the previous window's own top 12 by calls.
+		const calls: ToolCallStats[] = [];
+		let n = 0;
+		for (let i = 0; i < 12; i++) {
+			const name = `t${String(i).padStart(2, "0")}`;
+			for (let k = 0; k < 20 - i; k++) calls.push(tool(file, `c${n}`, `c${n++}`, name, 1));
+		}
+		// Previous window: 12 other tools dominate, the current tools appear with 1 call each.
+		for (let i = 0; i < 12; i++) {
+			const name = `p${String(i).padStart(2, "0")}`;
+			for (let k = 0; k < 50; k++) calls.push(tool(file, `c${n}`, `c${n++}`, name, 8));
+		}
+		for (let i = 0; i < 12; i++) calls.push(tool(file, `c${n}`, `c${n++}`, `t${String(i).padStart(2, "0")}`, 9));
+		insertToolCalls(calls);
+		const stats = buildWorkflowDashboard(db, "7d", "previous", NOW, getSessionsDir());
+		const current = stats.tools.byTool.map(row => row.tool);
+		expect(current).toEqual(Array.from({ length: 12 }, (_, i) => `t${String(i).padStart(2, "0")}`));
+		const prev = stats.comparison?.stats.tools;
+		expect(prev?.byTool.map(row => row.tool)).toEqual(current);
+		expect(prev?.byTool.every(row => row.calls === 1)).toBe(true);
+		expect(prev?.calls).toBe(12 * 50 + 12);
 	});
 });

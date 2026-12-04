@@ -8,6 +8,29 @@ export interface HashRoute {
 	range: TimeRange;
 	/** Deep-linked trace session file (traces only). */
 	session: string | null;
+	/** Workflow comparison choice (Workflow only). */
+	cmp: WorkflowCmp;
+}
+
+/** Workflow comparison choice: previous period, off, or the `YYYY-MM-DD` day the comparison window starts on. */
+export type WorkflowCmp = "prev" | "off" | `${number}-${number}-${number}`;
+
+export const DEFAULT_CMP: WorkflowCmp = "prev";
+
+const CMP_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/** True for a real calendar day written as `YYYY-MM-DD` (rejects `2026-02-30`). */
+function isCalendarDay(value: string): boolean {
+	const match = CMP_DATE.exec(value);
+	if (!match) return false;
+	const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+	const date = new Date(year, month - 1, day);
+	return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day;
+}
+
+function parseCmp(value: string | null): WorkflowCmp {
+	if (value === "prev" || value === "off") return value;
+	return value !== null && isCalendarDay(value) ? (value as WorkflowCmp) : DEFAULT_CMP;
 }
 
 export function parseHash(hash: string): HashRoute {
@@ -16,12 +39,14 @@ export function parseHash(hash: string): HashRoute {
 	const params = new URLSearchParams(queryPart ?? "");
 	const rangeParam = params.get("range");
 	const range = (TIME_RANGES as readonly string[]).includes(rangeParam ?? "") ? (rangeParam as TimeRange) : "24h";
-	return { section, range, session: params.get("s") };
+	return { section, range, session: params.get("s"), cmp: parseCmp(params.get("cmp")) };
 }
 
-export function buildHash({ section, range, session }: HashRoute): string {
+/** `cmp` is written only for the Workflow page and only when it differs from the default. */
+export function buildHash({ section, range, session, cmp }: HashRoute): string {
 	const sessionPart = session ? `&s=${encodeURIComponent(session)}` : "";
-	return `#/${section}?range=${range}${sessionPart}`;
+	const cmpPart = section === "workflow" && cmp !== DEFAULT_CMP ? `&cmp=${cmp}` : "";
+	return `#/${section}?range=${range}${sessionPart}${cmpPart}`;
 }
 
 /**
@@ -45,10 +70,12 @@ export function useHashRoute() {
 		};
 	}, []);
 
-	const navigate = useCallback((next: HashRoute) => {
+	const navigate = useCallback((next: HashRoute, opts?: { replace?: boolean }) => {
 		setRoute(next);
 		const hash = buildHash(next);
-		if (window.location.hash !== hash) history.pushState(null, "", hash);
+		if (window.location.hash === hash) return;
+		if (opts?.replace) history.replaceState(null, "", hash);
+		else history.pushState(null, "", hash);
 	}, []);
 
 	const setSection = useCallback(
@@ -59,6 +86,11 @@ export function useHashRoute() {
 	);
 	const setRange = useCallback((range: TimeRange) => navigate({ ...route, range }), [route, navigate]);
 	const setSession = useCallback((session: string | null) => navigate({ ...route, session }), [route, navigate]);
+	const setCmp = useCallback((cmp: WorkflowCmp) => navigate({ ...route, cmp }), [route, navigate]);
+	const replaceCmp = useCallback(
+		(cmp: WorkflowCmp) => navigate({ ...route, cmp }, { replace: true }),
+		[route, navigate],
+	);
 
-	return { ...route, setSection, setRange, setSession };
+	return { ...route, setSection, setRange, setSession, setCmp, replaceCmp };
 }

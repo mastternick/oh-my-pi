@@ -1,6 +1,7 @@
 /**
  * Workflow-efficiency view: spend, context and tool activity of the omp agents
- * (main, task subagents, advisors) over a 7/30/90-day window.
+ * (main, task subagents, advisors) over a dashboard time range, optionally
+ * compared with an earlier window of the same length.
  *
  * Read-only and DB-derived. Subagent and advisor transcripts are ingested as
  * their own `session_file` rows, so ONE grouped scan over `messages` already
@@ -13,29 +14,76 @@ import type { Database } from "bun:sqlite";
 import * as path from "node:path";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { currentDb, initDb, unpricedRequestSql } from "./db";
+import { timeRangeSpanMs } from "./aggregator";
 import type {
 	AgentType,
+	TimeRange,
 	WorkflowCompactionStats,
 	WorkflowDashboardStats,
 	WorkflowGroupRow,
+	WorkflowPeriodStats,
 	WorkflowSessionRow,
 	WorkflowToolRow,
-	WorkflowWindow,
 } from "./shared-types";
-
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-export const WORKFLOW_WINDOW_DAYS: Record<WorkflowWindow, number> = { "7d": 7, "30d": 30, "90d": 90 };
-
-export const DEFAULT_WORKFLOW_WINDOW: WorkflowWindow = "7d";
 
 const TOP_SESSIONS = 15;
 const TOP_TOOLS = 12;
 
-/** Parse a `?window=` value; `null` when it is not one of the offered windows. */
-export function parseWorkflowWindow(value: string | null | undefined): WorkflowWindow | null {
-	if (value === null || value === undefined || value === "") return DEFAULT_WORKFLOW_WINDOW;
-	return Object.hasOwn(WORKFLOW_WINDOW_DAYS, value) ? (value as WorkflowWindow) : null;
+/** A bad `range`/`compare` request, reported to the client as HTTP 400. */
+export class WorkflowRequestError extends Error {}
+
+/** `compare` query value: no comparison, the window right before the current one, or a `YYYY-MM-DD` start day. */
+export type WorkflowCompareRequest = "off" | "previous" | `${number}-${number}-${number}`;
+
+const COMPARE_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/** Local midnight of a `YYYY-MM-DD` day; `null` when it is not a real calendar day. */
+function localMidnight(date: string): number | null {
+	const match = COMPARE_DATE.exec(date);
+	if (!match) return null;
+	const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+	const start = new Date(year, month - 1, day);
+	if (start.getFullYear() !== year || start.getMonth() !== month - 1 || start.getDate() !== day) return null;
+	return start.getTime();
+}
+
+/** Parse `?compare=` (missing = off); `null` when it is neither `off`, `previous` nor a real `YYYY-MM-DD` day. */
+export function parseWorkflowCompare(value: string | null | undefined): WorkflowCompareRequest | null {
+	const trimmed = value?.trim();
+	if (!trimmed) return "off";
+	if (trimmed === "off" || trimmed === "previous") return trimmed;
+	return localMidnight(trimmed) === null ? null : (trimmed as WorkflowCompareRequest);
+}
+
+export interface WorkflowPeriods {
+	since: number;
+	until: number;
+	comparison: { mode: "previous" | "date"; since: number; until: number } | null;
+}
+
+/**
+ * Window bounds (inclusive, Unix ms) for a request made at `now`. `all` starts
+ * at 0. The comparison has the current window's length and never overlaps it:
+ * `previous` ends 1 ms before the current start, `date` starts at that day's
+ * local midnight and must end before the current start.
+ */
+export function resolveWorkflowPeriods(
+	range: TimeRange,
+	compare: WorkflowCompareRequest,
+	now: number,
+): WorkflowPeriods {
+	const span = timeRangeSpanMs(range);
+	const since = span === null ? 0 : now - span;
+	if (compare === "off") return { since, until: now, comparison: null };
+	if (span === null) throw new WorkflowRequestError("compare is not available for range=all");
+	if (compare === "previous") {
+		return { since, until: now, comparison: { mode: "previous", since: since - span, until: since - 1 } };
+	}
+	const start = localMidnight(compare);
+	if (start === null) throw new WorkflowRequestError("compare must be off, previous or a YYYY-MM-DD date");
+	const end = start + span - 1;
+	if (end >= since) throw new WorkflowRequestError("compare window must end before the current window starts");
+	return { since, until: now, comparison: { mode: "date", since: start, until: end } };
 }
 
 /**
@@ -132,17 +180,19 @@ export function rootSessionId(sessionFile: string, sessionsDir: string): string 
 }
 
 /**
- * Build the Workflow payload from `db` for `[until - window, until]`. Pure over
- * the database handle, so tests run it on a temp DB.
+ * Build the Workflow figures for `[since, until]` (both inclusive, Unix ms). Pure
+ * over the database handle, so tests run it on a temp DB. `byTool` lists the
+ * top tools by calls, or exactly `toolNames` (with their counts in this window,
+ * zero when unused) so a comparison window can be read against another
+ * window's top list.
  */
 export function buildWorkflowStats(
 	db: Database,
-	window: WorkflowWindow,
+	since: number,
 	until: number,
 	sessionsDir: string,
-): WorkflowDashboardStats {
-	const since = until - WORKFLOW_WINDOW_DAYS[window] * DAY_MS;
-
+	toolNames?: readonly string[],
+): WorkflowPeriodStats {
 	const groups = db
 		.query(
 			`SELECT session_file, agent_type, model, provider, MIN(folder) AS folder,
@@ -282,6 +332,7 @@ export function buildWorkflowStats(
 		.all(since, until) as WorkflowToolRow[];
 	const toolCalls = toolRows.reduce((sum, row) => sum + row.calls, 0);
 	const toolErrors = toolRows.reduce((sum, row) => sum + row.errors, 0);
+	const counts = new Map(toolRows.map(row => [row.tool, row]));
 	const waitCalls = toolRows.find(row => row.tool === "wait")?.calls ?? 0;
 
 	const compaction = db
@@ -303,7 +354,6 @@ export function buildWorkflowStats(
 			: null;
 
 	return {
-		window,
 		since,
 		until,
 		totals: {
@@ -335,9 +385,48 @@ export function buildWorkflowStats(
 		byModel: modelRows,
 		byProvider: sliceRows(byProvider),
 		topSessions,
-		tools: { calls: toolCalls, errors: toolErrors, waitCalls, byTool: toolRows.slice(0, TOP_TOOLS) },
+		tools: {
+			calls: toolCalls,
+			errors: toolErrors,
+			waitCalls,
+			byTool: toolNames
+				? toolNames.map(name => counts.get(name) ?? { tool: name, calls: 0, errors: 0 })
+				: toolRows.slice(0, TOP_TOOLS),
+		},
 		compactions,
 	};
+}
+
+/**
+ * Workflow payload for `range` and `compare`: the current window plus, when
+ * asked, a same-length comparison window. Pure over `db`; throws
+ * {@link WorkflowRequestError} for a combination the range cannot satisfy.
+ */
+export function buildWorkflowDashboard(
+	db: Database,
+	range: TimeRange,
+	compare: WorkflowCompareRequest,
+	now: number,
+	sessionsDir: string,
+): WorkflowDashboardStats {
+	const periods = resolveWorkflowPeriods(range, compare, now);
+	const stats = buildWorkflowStats(db, periods.since, periods.until, sessionsDir);
+	const comparison = periods.comparison
+		? {
+				mode: periods.comparison.mode,
+				since: periods.comparison.since,
+				until: periods.comparison.until,
+				// Current top tools, counted over the comparison window's full tool list.
+				stats: buildWorkflowStats(
+					db,
+					periods.comparison.since,
+					periods.comparison.until,
+					sessionsDir,
+					stats.tools.byTool.map(row => row.tool),
+				),
+			}
+		: null;
+	return { ...stats, range, comparison };
 }
 
 /**
@@ -346,19 +435,24 @@ export function buildWorkflowStats(
  * payload for a few seconds keeps a busy ingest from re-running it back to back.
  */
 const CACHE_TTL_MS = 15_000;
-const cache = new Map<WorkflowWindow, { db: Database; at: number; stats: WorkflowDashboardStats }>();
+const cache = new Map<string, { db: Database; at: number; stats: WorkflowDashboardStats }>();
 
-/** Workflow payload for `window`, computed from the live stats DB. */
+/** Workflow payload for `range` and `compare`, computed from the live stats DB. */
 export async function getWorkflowStats(
-	window: WorkflowWindow = DEFAULT_WORKFLOW_WINDOW,
+	range: TimeRange,
+	compare: WorkflowCompareRequest,
 ): Promise<WorkflowDashboardStats> {
 	await initDb();
 	const db = currentDb();
 	if (!db) throw new Error("stats database is not open");
 	const now = Date.now();
-	const cached = cache.get(window);
+	const key = `${range}|${compare}`;
+	const cached = cache.get(key);
 	if (cached && cached.db === db && now - cached.at < CACHE_TTL_MS) return cached.stats;
-	const stats = buildWorkflowStats(db, window, now, getSessionsDir());
-	cache.set(window, { db, at: now, stats });
+	const stats = buildWorkflowDashboard(db, range, compare, now, getSessionsDir());
+	for (const [entryKey, entry] of cache) {
+		if (entry.db !== db || now - entry.at >= CACHE_TTL_MS) cache.delete(entryKey);
+	}
+	cache.set(key, { db, at: now, stats });
 	return stats;
 }

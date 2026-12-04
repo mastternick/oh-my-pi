@@ -350,6 +350,8 @@ export class AdvisorRuntime {
 	 *  explicit reset/seed). While set, {@link waitForCatchup} resolves
 	 *  immediately: the primary agent NEVER parks on a failing advisor. */
 	#failing = false;
+	/** See {@link abandonedBatches}. */
+	#abandonedBatches = 0;
 	#latestMessages?: AgentMessage[];
 	#waiters: CatchupWaiter[] = [];
 	/** Bumped by every external {@link reset}/{@link dispose}. A drain iteration
@@ -401,6 +403,19 @@ export class AdvisorRuntime {
 	/** True after the runtime hard-stopped on repeated or permanent failures. */
 	get halted(): boolean {
 		return this.#halted;
+	}
+	/** True from the moment an advisor turn fails until one succeeds or an explicit reset. */
+	get failing(): boolean {
+		return this.#failing;
+	}
+	/**
+	 * Monotonic count of review batches dropped after a failure (retry budget
+	 * spent, non-retriable provider failure, refusal or quarantine exhausted).
+	 * Reset, dispose, session transitions and supersedes drop stale batches on
+	 * purpose and are not counted. Callers compare it before and after a wait.
+	 */
+	get abandonedBatches(): number {
+		return this.#abandonedBatches;
 	}
 	/**
 	 * True once the runtime has completed at least one review and has no queued
@@ -1343,6 +1358,7 @@ export class AdvisorRuntime {
 		}
 	}
 	#notifyTurnAbandoned(): void {
+		this.#abandonedBatches++;
 		try {
 			this.host.onTurnAbandoned?.();
 		} catch (err) {

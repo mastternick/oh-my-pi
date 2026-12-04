@@ -1219,8 +1219,8 @@ export interface SessionTrace {
 // Workflow efficiency (read-only view over `messages`, `tool_calls`, `snapcompact_compactions`)
 // ---------------------------------------------------------------------------
 
-/** Windows the Workflow page offers, in days. */
-export type WorkflowWindow = "7d" | "30d" | "90d";
+/** Dashboard time ranges (`?range=`); mirrored by the client's `data/range.ts`. */
+export type TimeRange = "1h" | "24h" | "7d" | "30d" | "90d" | "all";
 
 /** Cost per billed token class. `total` is the sum of the recorded `cost_total`, which may include priced extras. */
 export interface WorkflowCostSplit {
@@ -1278,10 +1278,9 @@ export interface WorkflowCompactionStats {
 	meanReduction: number | null;
 }
 
-/** `/api/stats/workflow` payload. Every figure derives from rows already in the stats DB. */
-export interface WorkflowDashboardStats {
-	window: WorkflowWindow;
-	/** Window start (inclusive) and end, Unix ms. */
+/** Every Workflow figure for one time window. Derives from rows already in the stats DB. */
+export interface WorkflowPeriodStats {
+	/** Window start and end (both inclusive), Unix ms. */
 	since: number;
 	until: number;
 	totals: {
@@ -1313,3 +1312,19 @@ export interface WorkflowDashboardStats {
 	/** `null` when no snapcompact compaction landed in the window. */
 	compactions: WorkflowCompactionStats | null;
 }
+
+/** A prior window a Workflow payload is compared against. */
+export interface WorkflowComparison {
+	/** `previous`: same-length window ending right before the current one; `date`: same-length window starting at a chosen local day. */
+	mode: "previous" | "date";
+	/** Comparison window bounds (inclusive), Unix ms. */
+	since: number;
+	until: number;
+	stats: WorkflowPeriodStats;
+}
+
+/** `/api/stats/workflow` payload: the selected range plus an optional comparison period. */
+export type WorkflowDashboardStats = WorkflowPeriodStats & {
+	range: TimeRange;
+	comparison: WorkflowComparison | null;
+};

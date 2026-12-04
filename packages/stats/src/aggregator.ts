@@ -58,6 +58,7 @@ import type {
 	RequestDetails,
 	SessionEntry,
 	SessionModelUsageEntry,
+	TimeRange,
 	ToolDashboardStats,
 } from "./types";
 import { computeUsageWindowStats, fetchUsageData, type UsageDataSnapshot } from "./usage-windows";
@@ -494,8 +495,6 @@ async function syncAllSessionsLocked(
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
-type TimeRange = "1h" | "24h" | "7d" | "30d" | "90d" | "all";
-
 const DEFAULT_TIME_RANGE: TimeRange = "24h";
 
 /** Span and series bucket per range; mirrored by the client's `data/range.ts`. */
@@ -519,6 +518,18 @@ export function getTimeRangeConfig(range?: string | null): RangeWindow {
 		cutoff: config.spanMs === null ? null : Date.now() - config.spanMs,
 		bucketMs: config.bucketMs,
 	};
+}
+
+/** Resolve a `?range=` value to a known range: empty/missing is the default (24h), an unknown value is `null`. */
+export function parseTimeRange(value: string | null | undefined): TimeRange | null {
+	const normalized = value?.trim().toLowerCase();
+	if (!normalized) return DEFAULT_TIME_RANGE;
+	return Object.hasOwn(TIME_RANGES, normalized) ? (normalized as TimeRange) : null;
+}
+
+/** Span of `range` in ms; `null` for all time. */
+export function timeRangeSpanMs(range: TimeRange): number | null {
+	return TIME_RANGES[range].spanMs;
 }
 
 /**

@@ -1,4 +1,5 @@
 import type {
+	AuxiliaryCostStats,
 	CostDashboardStats,
 	FolderStats,
 	FrustrationDashboardStats,
@@ -86,6 +87,15 @@ const ACTION_HEADERS = { "X-Omp-Stats-Action": "1" };
 
 export async function getOverviewStats(range: TimeRange = "24h", signal?: AbortSignal): Promise<OverviewStats> {
 	return fetchJson<OverviewStats>(`${API_BASE}/stats/overview?range=${encodeURIComponent(range)}`, {
+		signal,
+	});
+}
+
+export async function getAuxiliaryCostStats(
+	range: TimeRange = "24h",
+	signal?: AbortSignal,
+): Promise<AuxiliaryCostStats> {
+	return fetchJson<AuxiliaryCostStats>(`${API_BASE}/stats/auxiliary-cost?range=${encodeURIComponent(range)}`, {
 		signal,
 	});
 }

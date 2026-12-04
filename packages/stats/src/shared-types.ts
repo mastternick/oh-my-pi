@@ -216,6 +216,64 @@ export interface SideChannelStats extends UsageAttributionTotals {
 	decision: boolean;
 }
 
+/** One model that served an {@link AuxiliaryCostRow}, with its share of the calls. */
+export interface AuxiliaryCostModel {
+	model: string;
+	calls: number;
+}
+
+/**
+ * Spend of one auxiliary purpose: a side channel (`title`, `judge`,
+ * `cache-warm:extension-override`, …) by its stored purpose, or one advisor by
+ * `advisor:<slug>`. Plain conversation turns are not auxiliary and never get a row.
+ */
+export interface AuxiliaryCostRow {
+	/** Stored purpose, or `advisor:<slug>` for an advisor's own transcript. */
+	purpose: string;
+	/** Side-channel category of the purpose; `advisor` for advisors. */
+	category: string;
+	calls: number;
+	inputTokens: number;
+	outputTokens: number;
+	cacheReadTokens: number;
+	cacheWriteTokens: number;
+	/** API-equivalent cost in dollars. */
+	cost: number;
+	/** `cost` divided by the window's total spend (0 when that is 0). */
+	share: number;
+	/** Busiest models first, at most three. */
+	models: AuxiliaryCostModel[];
+	/** Distinct models behind the row, beyond the listed ones included. */
+	modelCount: number;
+	/** Calls with tokens but no tariff to price them (the zero in `cost` is unknown spend, not free). */
+	unpricedCalls: number;
+	/** Zero cost and zero tokens: the calls journaled no usage, so the spend is unknown. */
+	usageMissing: boolean;
+}
+
+/** Auxiliary spend by purpose over a time window, with the total spend that makes the shares readable. */
+export interface AuxiliaryCostStats {
+	/** Window start (ms); `null` for all time. */
+	cutoff: number | null;
+	/**
+	 * Rollups are rebuilding (many dirty hours, some inside this window): turns and side channels lag the advisor
+	 * rows, so shares are approximate.
+	 */
+	stale: boolean;
+	/** Rows sorted by cost, most expensive first. */
+	rows: AuxiliaryCostRow[];
+	/** Sum of the rows. */
+	auxiliary: UsageAttributionTotals & {
+		/** Sum of the rows' `unpricedCalls`: the total cost leaves these calls out. */
+		unpricedCalls: number;
+		share: number;
+	};
+	/** Spend of everything else: conversation turns of every agent type, discarded turns included. */
+	turnCost: number;
+	/** `auxiliary.totalCost + turnCost`: the denominator of every share. */
+	totalCost: number;
+}
+
 /**
  * Frustration tallies over a set of user messages. Each message counts once,
  * classified by its cached judge verdict when one exists, else by the regex

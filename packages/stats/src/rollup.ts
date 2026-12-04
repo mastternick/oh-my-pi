@@ -27,11 +27,13 @@
 
 import type { Database } from "bun:sqlite";
 import { currentDb, unpricedRequestSql } from "./db";
-import { isDecisionModelApi, sideChannelCategory } from "./side-channels";
+import { advisorSlug, isDecisionModelApi, sideChannelCategory } from "./side-channels";
 import type {
 	AgentType,
 	AgentTypeStats,
 	AggregatedStats,
+	AuxiliaryCostRow,
+	AuxiliaryCostStats,
 	CostTimeSeriesPoint,
 	DailyActivityPoint,
 	DashboardStats,
@@ -512,6 +514,12 @@ function dirtyIsSmall(database: Database): boolean {
 	return row.n <= EXACT_DIRTY_LIMIT;
 }
 
+/** Whether any dirty hour overlaps `[cutoff, now]` (any dirty hour for all time). */
+function hasDirtyHourSince(database: Database, cutoff: number | null): boolean {
+	const from = cutoff === null ? 0 : Math.floor(cutoff / HOUR_MS) * HOUR_MS;
+	return database.query("SELECT 1 FROM rollup_dirty WHERE bucket >= ? LIMIT 1").get(from) !== null;
+}
+
 /**
  * Message facts covering `[cutoff, now]`, at hour granularity (5-minute raw
  * buckets when `fine`). See the module docs for the union's parts.
@@ -806,6 +814,130 @@ export function getUsageAttribution(
 		byAgentType: [...byAgentType.values()],
 		bySideChannel: [...bySideChannel.values()].sort((a, b) => b.totalRequests - a.totalRequests),
 	};
+}
+
+/** Models listed per auxiliary purpose. */
+const AUXILIARY_MODELS_SHOWN = 3;
+
+/**
+ * Spend of auxiliary model calls by purpose: every side channel by its stored
+ * purpose, and every advisor by `advisor:<slug>` (an advisor's turns carry no
+ * purpose; the slug comes from the stored transcript path, so those rows are
+ * read raw). Conversation turns of main agents and subagents, and discarded
+ * turns, get no row but count in the total spend the shares divide by.
+ */
+export function getAuxiliaryCost(cutoff: number | null = null): AuxiliaryCostStats {
+	type Part = {
+		requests: number;
+		input_tokens: number | null;
+		output_tokens: number | null;
+		cache_read_tokens: number | null;
+		cache_write_tokens: number | null;
+		cost_total: number | null;
+		unpriced: number | null;
+	};
+	const parts = `SUM(f.requests) AS requests, SUM(f.input_tokens) AS input_tokens,
+		 SUM(f.output_tokens) AS output_tokens, SUM(f.cache_read_tokens) AS cache_read_tokens,
+		 SUM(f.cache_write_tokens) AS cache_write_tokens, TOTAL(f.cost_total) AS cost_total,
+		 SUM(f.unpriced) AS unpriced`;
+	const rows = queryMessages<Part & { agent_type: string | null; purpose: string | null; model: string }>(
+		{ cutoff },
+		`f.agent_type AS agent_type, f.purpose AS purpose, f.model AS model, ${parts}`,
+		"GROUP BY f.agent_type, f.purpose, f.model",
+	);
+
+	const byPurpose = new Map<string, { category: string; models: Map<string, number>; row: AuxiliaryCostRow }>();
+	let turnCost = 0;
+	const add = (purpose: string, category: string, model: string, part: Part) => {
+		let entry = byPurpose.get(purpose);
+		if (!entry) {
+			const row: AuxiliaryCostRow = {
+				purpose,
+				category,
+				calls: 0,
+				inputTokens: 0,
+				outputTokens: 0,
+				cacheReadTokens: 0,
+				cacheWriteTokens: 0,
+				cost: 0,
+				share: 0,
+				models: [],
+				modelCount: 0,
+				unpricedCalls: 0,
+				usageMissing: false,
+			};
+			entry = { category, models: new Map(), row };
+			byPurpose.set(purpose, entry);
+		}
+		entry.row.calls += part.requests;
+		entry.row.inputTokens += part.input_tokens ?? 0;
+		entry.row.outputTokens += part.output_tokens ?? 0;
+		entry.row.cacheReadTokens += part.cache_read_tokens ?? 0;
+		entry.row.cacheWriteTokens += part.cache_write_tokens ?? 0;
+		entry.row.cost += part.cost_total ?? 0;
+		entry.row.unpricedCalls += part.unpriced ?? 0;
+		entry.models.set(model, (entry.models.get(model) ?? 0) + part.requests);
+	};
+
+	for (const row of rows) {
+		const category = sideChannelCategory(row.purpose);
+		if (category !== null) add(row.purpose as string, category, row.model, row);
+		// Advisor turns are re-read below, by transcript; everything else is a turn.
+		else if (row.agent_type !== "advisor" || row.purpose !== null) turnCost += row.cost_total ?? 0;
+	}
+
+	const database = currentDb();
+	const since = normalizeCutoff(cutoff);
+	// Advisor slugs live only in `session_file`, which the rollup drops, so these rows scan `messages` raw
+	// (no index covers agent_type + purpose; the advisor set is small next to the whole table).
+	const advisorRows = database
+		? (database
+				.query(
+					`SELECT session_file, model, COUNT(*) AS requests, SUM(input_tokens) AS input_tokens,
+					 SUM(output_tokens) AS output_tokens, SUM(cache_read_tokens) AS cache_read_tokens,
+					 SUM(cache_write_tokens) AS cache_write_tokens, TOTAL(cost_total) AS cost_total,
+					 SUM(${unpricedRequestSql()}) AS unpriced
+					 FROM messages WHERE agent_type = 'advisor' AND purpose IS NULL${since !== null ? " AND timestamp >= ?" : ""}
+					 GROUP BY session_file, model`,
+				)
+				.all(...(since !== null ? [since] : [])) as (Part & { session_file: string; model: string })[])
+		: [];
+	for (const row of advisorRows) add(`advisor:${advisorSlug(row.session_file)}`, "advisor", row.model, row);
+
+	const result: AuxiliaryCostRow[] = [];
+	const auxiliary = {
+		totalRequests: 0,
+		totalInputTokens: 0,
+		totalOutputTokens: 0,
+		totalCacheReadTokens: 0,
+		totalCacheWriteTokens: 0,
+		totalCost: 0,
+		unpricedCalls: 0,
+		share: 0,
+	};
+	for (const { models, row } of byPurpose.values()) {
+		const ranked = [...models].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+		row.models = ranked.slice(0, AUXILIARY_MODELS_SHOWN).map(([model, calls]) => ({ model, calls }));
+		row.modelCount = ranked.length;
+		row.usageMissing =
+			row.cost === 0 && row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens === 0;
+		auxiliary.totalRequests += row.calls;
+		auxiliary.totalInputTokens += row.inputTokens;
+		auxiliary.totalOutputTokens += row.outputTokens;
+		auxiliary.totalCacheReadTokens += row.cacheReadTokens;
+		auxiliary.totalCacheWriteTokens += row.cacheWriteTokens;
+		auxiliary.totalCost += row.cost;
+		auxiliary.unpricedCalls += row.unpricedCalls;
+		result.push(row);
+	}
+	const totalCost = auxiliary.totalCost + turnCost;
+	for (const row of result) row.share = totalCost > 0 ? row.cost / totalCost : 0;
+	auxiliary.share = totalCost > 0 ? auxiliary.totalCost / totalCost : 0;
+	result.sort((a, b) => b.cost - a.cost || b.calls - a.calls || a.purpose.localeCompare(b.purpose));
+	// While many hours are dirty the rollup serves stale rows but the advisor scan above is fresh, so shares mix
+	// two snapshots; the dashboard says so instead of presenting them as exact. Only dirty hours inside the window matter.
+	const stale = database ? !dirtyIsSmall(database) && hasDirtyHourSince(database, since) : false;
+	return { cutoff: since, stale, rows: result, auxiliary, turnCost, totalCost };
 }
 
 /** Requests, errors, tokens and cost per bucket. */

@@ -39,6 +39,7 @@ import {
 	Table,
 	TableSkeleton,
 } from "../ui";
+import { AuxiliaryCostCard } from "./AuxiliaryCostCard";
 
 export interface OverviewRouteProps {
 	active: boolean;
@@ -251,8 +252,10 @@ export function OverviewRoute({ active, range, onRequestClick }: OverviewRoutePr
 				</Card>
 			)}
 
+			<AuxiliaryCostCard active={active} range={range} index={4} />
+
 			<Card
-				index={4}
+				index={5}
 				title={
 					<>
 						<Dot tone="live" pulse /> Latest requests

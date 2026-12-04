@@ -25,6 +25,7 @@ import {
 	type SessionParserState,
 } from "./parser";
 import {
+	getAuxiliaryCost,
 	getCostTimeSeries,
 	getModelPerformanceSeries,
 	getModelTimeSeries,
@@ -48,6 +49,7 @@ import type { SyncWorkerRequest, SyncWorkerResponse } from "./sync-worker";
 // JavaScript entry. Standalone source `omp-stats` keeps using this package's
 // own sync-worker source file.
 import type {
+	AuxiliaryCostStats,
 	DashboardStats,
 	FolderStats,
 	MessageStats,
@@ -564,6 +566,12 @@ export async function getModelDashboardStats(
 export async function getCostDashboardStats(range?: string | null): Promise<Pick<DashboardStats, "costSeries">> {
 	await initDb();
 	return { costSeries: getCostTimeSeries(getTimeRangeConfig(range).cutoff) };
+}
+
+/** Auxiliary spend by purpose (side channels, advisors by slug) over a `?range=` window. */
+export async function getAuxiliaryCostStats(range?: string | null): Promise<AuxiliaryCostStats> {
+	await initDb();
+	return getAuxiliaryCost(getTimeRangeConfig(range).cutoff);
 }
 
 export async function getFolderStats(range?: string | null): Promise<FolderStats[]> {

@@ -10,3 +10,7 @@ User-authored skills separate; tool NEVER edits them.
 `name`: kebab-case (lowercase letters, digits, hyphens).
 `description`: specific; drives discovery.
 No frontmatter in `body`; generated from `name` and `description`.
+
+`files`: optional `{path, content}[]`, `path` = `references/<name>.md` (flat, ≤64KB). Writes/updates those files; empty `content` deletes one; unspecified references kept.
+Before `update`, read the skill: integrate into the relevant section, dedupe, delete outdated info. Keep SKILL.md compact (essential steps, ~500–1,500 tokens); move examples, incidents, long procedures to `references/`, linked as `skill://<name>/references/<file>.md`. Extract the reusable rule, not the incident. `description`: one sentence, when to use.
+Result `restructure_required` (SKILL.md >6,000 bytes or description >300 chars): saved intact; one automatic follow-up turn asks you to split it. Move, never drop.

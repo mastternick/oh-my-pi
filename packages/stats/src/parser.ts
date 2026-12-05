@@ -426,8 +426,11 @@ function extractToolCalls(
 		const toolName = sanitizeToolName(block.name);
 		if (toolName === null) continue;
 		let argsChars = 0;
+		let targetPath: string | null = null;
 		try {
-			argsChars = JSON.stringify(block.arguments ?? {}).length;
+			const args = block.arguments ?? {};
+			argsChars = JSON.stringify(args).length;
+			if (toolName === "read" && typeof args.path === "string" && args.path.length > 0) targetPath = args.path;
 		} catch {
 			// Non-serializable arguments (shouldn't happen in persisted JSONL); size unknown.
 		}
@@ -437,6 +440,7 @@ function extractToolCalls(
 			toolCallId: block.id,
 			folder,
 			toolName,
+			targetPath,
 			model: msg.model,
 			provider: msg.provider,
 			timestamp: coerceEntryTimestamp(msg.timestamp, entry),

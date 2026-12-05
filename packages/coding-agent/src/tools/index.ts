@@ -281,6 +281,8 @@ export interface ToolSession {
 	skillHintVisible?: boolean;
 	/** Rediscover live session skills after a tool mutates their backing files. */
 	refreshSkills?: () => Promise<void>;
+	/** Queue one automatic compact-skill restructure follow-up for this session. */
+	onManagedSkillRestructure?: (name: string) => void;
 	/** The session as the holder `skill://` rediscovers through when a skill's files are gone. */
 	skillRediscoveryHost?: () => SkillRediscoveryHost;
 	/** Pre-loaded prompt templates */

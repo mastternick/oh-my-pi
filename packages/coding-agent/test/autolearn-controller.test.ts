@@ -1,4 +1,7 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type {
@@ -17,6 +20,8 @@ import type { ResponseInput, ResponseOutputItem } from "@oh-my-pi/pi-ai/provider
 import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { AutoLearnController, buildAutoLearnInstructions } from "@oh-my-pi/pi-coding-agent/autolearn/controller";
+import { getManagedSkillsDir } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
+import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAutoLearnCaptureRunner } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -72,6 +77,141 @@ class FakeSession {
 		this.emit({ type: "agent_end", messages });
 	}
 }
+
+function installController(session: FakeSession, overrides: Record<string, unknown> = {}): AutoLearnController {
+	const settings = Settings.isolated({ "autolearn.enabled": true, ...overrides });
+	return new AutoLearnController({
+		session: session as unknown as AgentSession,
+		settings,
+		capture: content => session.capture(content),
+	});
+}
+
+describe("managed skill restructure follow-up", () => {
+	let originalAgentDir: string;
+	let tempDir: string;
+
+	beforeEach(async () => {
+		originalAgentDir = getAgentDir();
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-restructure-"));
+		setAgentDir(path.join(tempDir, "agent"));
+	});
+
+	afterEach(async () => {
+		setAgentDir(originalAgentDir);
+		await fs.rm(tempDir, { recursive: true, force: true });
+	});
+
+	async function writeSkill(name: string, body: string, refs: string[] = []): Promise<void> {
+		const dir = path.join(getManagedSkillsDir(), name);
+		await fs.mkdir(path.join(dir, "references"), { recursive: true });
+		await Bun.write(path.join(dir, "SKILL.md"), body);
+		for (const ref of refs) await Bun.write(path.join(dir, "references", ref), "x");
+	}
+
+	const settle = () => Bun.sleep(30);
+
+	it("queues exactly one follow-up per skill, injecting content and reference names", async () => {
+		await writeSkill("big", "UNIQUE-BODY $& {{name}}", ["old.md"]);
+		const session = new FakeSession();
+		const controller = installController(session);
+		controller.requestRestructure("big");
+		controller.requestRestructure("big");
+		session.agentStart();
+		session.agentEnd();
+		await settle();
+		expect(session.captures).toHaveLength(1);
+		expect(session.captures[0]).toContain('"big"');
+		expect(session.captures[0]).toContain("UNIQUE-BODY $& {{name}}");
+		expect(session.captures[0]).toContain("old.md");
+		expect(session.captures[0]).not.toContain("Read it");
+		controller.requestRestructure("big");
+		session.agentStart();
+		session.agentEnd();
+		await settle();
+		expect(session.captures).toHaveLength(1);
+	});
+
+	it("queues nothing when no skill is over budget", async () => {
+		const session = new FakeSession();
+		installController(session);
+		session.agentStart();
+		session.agentEnd();
+		await settle();
+		expect(session.captures).toHaveLength(0);
+	});
+
+	it("holds the follow-up during plan mode and goal mode", async () => {
+		await writeSkill("big", "body");
+		for (const mode of ["planEnabled", "goalEnabled"] as const) {
+			const session = new FakeSession();
+			session[mode] = true;
+			const controller = installController(session);
+			controller.requestRestructure("big");
+			session.agentStart();
+			session.agentEnd();
+			await settle();
+			expect(session.captures).toHaveLength(0);
+			session[mode] = false;
+			session.agentStart();
+			session.agentEnd();
+			await settle();
+			expect(session.captures).toHaveLength(1);
+		}
+	});
+
+	it("holds the follow-up while a capture is in flight and runs a pending capture afterwards", async () => {
+		await writeSkill("big", "body");
+		const session = new FakeSession();
+		const controller = installController(session, { "autolearn.autoContinue": true, "autolearn.minToolCalls": 1 });
+		let release!: () => void;
+		session.captureGate = new Promise<void>(resolve => {
+			release = resolve;
+		});
+		session.agentStart();
+		session.toolCalls(1);
+		session.agentEnd();
+		await settle();
+		expect(session.captures).toHaveLength(1);
+		controller.requestRestructure("big");
+		session.agentStart();
+		session.agentEnd();
+		await settle();
+		expect(session.captures).toHaveLength(1);
+		release();
+		await settle();
+		session.captureGate = undefined;
+		session.agentStart();
+		session.agentEnd();
+		await settle();
+		expect(session.captures).toHaveLength(2);
+		expect(session.captures[1]).toContain('"big"');
+	});
+
+	it("runs a capture queued during a restructure turn once it finishes", async () => {
+		await writeSkill("big", "body");
+		const session = new FakeSession();
+		const controller = installController(session, { "autolearn.autoContinue": true, "autolearn.minToolCalls": 1 });
+		let release!: () => void;
+		session.captureGate = new Promise<void>(resolve => {
+			release = resolve;
+		});
+		controller.requestRestructure("big");
+		session.agentStart();
+		session.agentEnd();
+		await settle();
+		expect(session.captures).toHaveLength(1);
+		session.agentStart();
+		session.toolCalls(1);
+		session.agentEnd();
+		await settle();
+		expect(session.captures).toHaveLength(1);
+		session.captureGate = undefined;
+		release();
+		await settle();
+		expect(session.captures).toHaveLength(2);
+	});
+});
 
 function install(session: FakeSession, overrides: Record<string, unknown> = {}): Settings {
 	const settings = Settings.isolated({ "autolearn.enabled": true, ...overrides });

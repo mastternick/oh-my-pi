@@ -2,6 +2,7 @@ import { format } from "@oh-my-pi/pi-utils/dates";
 import { useEffect, useMemo } from "react";
 import { BarList, ShareBar } from "../charts";
 import {
+	formatBytes,
 	formatCompact,
 	formatCost,
 	formatDurationMs,
@@ -203,6 +204,7 @@ export function WorkflowRoute({ active, range, cmp, onCmpChange, onCmpClamp }: W
 							<Sessions rows={data.topSessions} data={data} />
 							<div className="grid grid-2">
 								<Tools data={data} prev={prev} />
+								<Skills data={data} />
 								<Compactions data={data} prev={prev} />
 							</div>
 						</div>
@@ -605,11 +607,85 @@ function Tools({ data, prev }: { data: WorkflowDashboardStats; prev: WorkflowPer
 	);
 }
 
+function Skills({ data }: { data: WorkflowDashboardStats }) {
+	const skills = data.skills;
+	const catalog = skills.catalog;
+	const catalogRows = catalog.skills.slice(0, 8);
+	const [latest, earlier] = catalog.trend;
+	const latestBytes = latest ? latest.skillBytes + latest.referenceBytes : null;
+	const sizeDelta = latest && earlier ? latestBytes! - (earlier.skillBytes + earlier.referenceBytes) : null;
+	type CatalogRow = (typeof catalogRows)[number];
+	const columns: Column<CatalogRow>[] = [
+		{
+			key: "skill",
+			header: "Skill",
+			render: row => (
+				<span className="truncate" title={row.skill}>
+					{row.skill}
+				</span>
+			),
+		},
+		{
+			key: "size",
+			header: "Files",
+			align: "right",
+			render: row => formatBytes(row.skillBytes + row.referenceBytes),
+			sort: row => row.skillBytes + row.referenceBytes,
+		},
+	];
+	return (
+		<Card
+			index={5}
+			title="Skills"
+			description="Context consumed by skill reads; token values are estimates (characters ÷ 4)"
+		>
+			<div className="stack" style={{ gap: 12 }}>
+				<StatGrid min={120}>
+					<Stat size="sm" label="Reads" value={formatInteger(skills.reads)} />
+					<Stat size="sm" label="Repeat reads" value={formatInteger(skills.repeatReads)} />
+					<Stat size="sm" label="Estimated tokens" value={formatCompact(Math.round(skills.estimatedTokens))} />
+					<Stat
+						size="sm"
+						label="Catalog descriptions"
+						value={formatInteger(catalog.descriptionChars)}
+						hint="characters"
+					/>
+					{latestBytes !== null && (
+						<Stat
+							size="sm"
+							label="Catalog size"
+							value={formatBytes(latestBytes)}
+							hint={
+								sizeDelta === null
+									? `${latest.skills} skills`
+									: `${sizeDelta >= 0 ? "+" : "-"}${formatBytes(Math.abs(sizeDelta))} vs ${earlier.day}`
+							}
+						/>
+					)}
+				</StatGrid>
+				{skills.bySkill.length === 0 ? (
+					<EmptyState title="No skill reads in this window" />
+				) : (
+					<BarList
+						items={skills.bySkill.slice(0, 12).map(row => ({
+							key: row.skill,
+							label: row.skill,
+							value: row.resultChars,
+							display: `${formatCompact(Math.round(row.estimatedTokens))} tok est · ${formatInteger(row.repeatReads)} repeat`,
+						}))}
+					/>
+				)}
+				{catalogRows.length > 0 && <Table rows={catalogRows} rowKey={row => row.skill} columns={columns} dense />}
+			</div>
+		</Card>
+	);
+}
+
 function Compactions({ data, prev }: { data: WorkflowDashboardStats; prev: WorkflowPeriodStats | null }) {
 	const c = data.compactions;
 	const before = prev?.compactions ?? null;
 	return (
-		<Card index={5} title="Compactions" description="Snapcompact context estimates before and after each compaction">
+		<Card index={6} title="Compactions" description="Snapcompact context estimates before and after each compaction">
 			{c === null && before === null ? (
 				<EmptyState title="No compactions recorded in this window" />
 			) : (

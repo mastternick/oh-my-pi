@@ -12,13 +12,17 @@
  * session's lifetime — `newSession` resets the session in place without
  * re-running startup — so the controller needs no disposal.
  */
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import autolearnGuidance from "../prompts/system/autolearn-guidance.md" with { type: "text" };
 import autolearnGuidanceLearn from "../prompts/system/autolearn-guidance-learn.md" with { type: "text" };
 import autolearnNudgeAutoContinue from "../prompts/system/autolearn-nudge-autocontinue.md" with { type: "text" };
+import autolearnRestructure from "../prompts/system/autolearn-restructure.md" with { type: "text" };
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 
+import { getManagedSkillsDir } from "./managed-skills";
 import { cfgAutolearnAutoContinue, cfgAutolearnEnabled, cfgAutolearnMinToolCalls } from "./settings";
 
 const AUTOLEARN_NUDGE_AUTOCONTINUE = autolearnNudgeAutoContinue.trim();
@@ -46,6 +50,8 @@ export interface AutoLearnControllerOptions {
 	capture: (content: string) => Promise<void>;
 }
 
+const AUTOLEARN_RESTRUCTURE = autolearnRestructure.trim();
+
 export class AutoLearnController {
 	readonly #session: AgentSession;
 	readonly #settings: Settings;
@@ -62,6 +68,10 @@ export class AutoLearnController {
 	#captureInFlight = false;
 	/** One newer eligible primary stop arrived while capture was running. */
 	#capturePending = false;
+	/** Skills already scheduled for an automatic restructure this session. */
+	readonly #restructureRequested = new Set<string>();
+	/** Skills waiting for their serialized restructure capture turn. */
+	readonly #restructurePending = new Set<string>();
 
 	constructor(options: AutoLearnControllerOptions) {
 		this.#session = options.session;
@@ -70,6 +80,13 @@ export class AutoLearnController {
 		// The listener closure captures `this`, so the session's listener array
 		// keeps the controller alive — no stored unsubscribe needed.
 		this.#session.subscribe(event => this.#onEvent(event));
+	}
+
+	/** Called by manage_skill after saving an over-budget skill. */
+	requestRestructure(name: string): void {
+		if (this.#restructureRequested.has(name)) return;
+		this.#restructureRequested.add(name);
+		this.#restructurePending.add(name);
 	}
 
 	#onEvent(event: AgentSessionEvent): void {
@@ -112,6 +129,13 @@ export class AutoLearnController {
 		}
 		// The controller is installed regardless of the flag; honor its live value.
 		if (!cfgAutolearnEnabled.get(this.#settings)) return;
+		if (this.#restructurePending.size > 0) {
+			if (this.#session.getPlanModeState()?.enabled) return;
+			if (startedInGoalMode || this.#session.getGoalModeState()?.enabled) return;
+			if (this.#captureInFlight) return;
+			this.#startNextRestructure();
+			return;
+		}
 		const minToolCalls = cfgAutolearnMinToolCalls.get(this.#settings);
 		if (toolCalls < minToolCalls) return;
 		// Never interrupt plan-mode review.
@@ -135,6 +159,35 @@ export class AutoLearnController {
 			return;
 		}
 		this.#startCapture();
+	}
+
+	#startNextRestructure(): void {
+		const [name] = this.#restructurePending;
+		if (name === undefined) return;
+		this.#restructurePending.delete(name);
+		this.#captureInFlight = true;
+		void this.#buildRestructurePrompt(name)
+			.then(prompt => this.#capture(prompt))
+			.catch(err => {
+				logger.warn("auto-learn restructure failed", { err });
+			})
+			.finally(() => {
+				this.#captureInFlight = false;
+				if (!this.#capturePending) return;
+				this.#capturePending = false;
+				this.#startCapture();
+			});
+	}
+
+	/** The capture turn cannot read files, so inline the skill's current content. */
+	async #buildRestructurePrompt(name: string): Promise<string> {
+		const dir = path.join(getManagedSkillsDir(), name);
+		const content = await Bun.file(path.join(dir, "SKILL.md")).text();
+		const refs = await fs.readdir(path.join(dir, "references")).catch(() => [] as string[]);
+		const references = refs.length > 0 ? refs.sort().join(", ") : "(none)";
+		return AUTOLEARN_RESTRUCTURE.replaceAll("{{name}}", name)
+			.replaceAll("{{references}}", () => references)
+			.replaceAll("{{content}}", () => content);
 	}
 
 	#startCapture(): void {

@@ -20,15 +20,25 @@ const manageSkillSchema = type({
 		"one-line description of when to use the skill (required for create/update)",
 	),
 	"body?": type("string").describe("the SKILL.md body in markdown, no frontmatter (required for create/update)"),
+	"files?": type({
+		path: type("string").describe("references/<name>.md; flat markdown file under references/"),
+		content: type("string").describe("reference markdown; empty content deletes this reference"),
+	})
+		.array()
+		.describe("reference files to create, update, or delete; unspecified files are preserved"),
 }).narrow(
 	(p, ctx) =>
-		p.action === "delete" ||
-		(p.description !== undefined && p.body !== undefined) ||
+		(p.action === "delete" && p.files === undefined) ||
+		(p.action !== "delete" && p.description !== undefined && p.body !== undefined) ||
 		// Enforce the action/field contract at validation time rather than only in
 		// execute. Kept as a cross-field narrow (not a discriminated union) so the
 		// wire schema stays a single root object — strict structured-output mode and
 		// the Anthropic tool-schema builder both require that.
-		ctx.mustBe('used with both "description" and "body" for "create" and "update"'),
+		ctx.mustBe(
+			p.action === "delete"
+				? 'used without "files" for "delete" (deleting a skill removes all its references)'
+				: 'used with both "description" and "body" for "create" and "update"',
+		),
 );
 
 export type ManageSkillParams = typeof manageSkillSchema.infer;
@@ -47,11 +57,14 @@ export class ManageSkillTool implements AgentTool<typeof manageSkillSchema> {
 	readonly loadMode = "essential" as const;
 	readonly summary = "Create, update, or delete an isolated managed skill";
 
-	constructor(private readonly refreshSkills?: () => Promise<void>) {}
+	constructor(
+		private readonly refreshSkills?: () => Promise<void>,
+		private readonly onRestructureRequired?: (name: string) => void,
+	) {}
 
 	static createIf(session: ToolSession): ManageSkillTool | null {
 		if (!cfgAutolearnEnabled.get(session.settings)) return null;
-		return new ManageSkillTool(session.refreshSkills);
+		return new ManageSkillTool(session.refreshSkills, session.onManagedSkillRestructure);
 	}
 
 	async execute(_id: string, params: ManageSkillParams): Promise<AgentToolResult> {
@@ -87,18 +100,28 @@ export class ManageSkillTool implements AgentTool<typeof manageSkillSchema> {
 				details: { action: "create", name: params.name, shadowed: true },
 			};
 		}
-		const { path: skillPath } = await writeManagedSkill({
+		const { path: skillPath, overBudget } = await writeManagedSkill({
 			action: params.action,
 			name: params.name,
 			description: params.description,
 			body: params.body,
+			files: params.files,
 		});
 		await this.refreshSkills?.();
 		const relativePath = path.relative(getManagedSkillsDir(), skillPath);
 		const verb = params.action === "create" ? "Created" : "Updated";
+		const restructureNotice = overBudget
+			? " restructure_required: this skill exceeds the compact skill budget; an automatic follow-up will split it into SKILL.md plus references/ without dropping content."
+			: "";
+		if (overBudget) this.onRestructureRequired?.(sanitizeSkillName(params.name));
 		return {
-			content: [{ type: "text", text: `${verb} managed skill "${params.name}" (managed-skills/${relativePath}).` }],
-			details: { action: params.action, name: params.name },
+			content: [
+				{
+					type: "text",
+					text: `${verb} managed skill "${params.name}" (managed-skills/${relativePath}).${restructureNotice}`,
+				},
+			],
+			details: { action: params.action, name: params.name, overBudget, restructure_required: overBudget },
 		};
 	}
 }

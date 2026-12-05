@@ -12,7 +12,7 @@
 
 import type { Database } from "bun:sqlite";
 import * as path from "node:path";
-import { getSessionsDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getSessionsDir } from "@oh-my-pi/pi-utils";
 import { currentDb, initDb, unpricedRequestSql } from "./db";
 import { timeRangeSpanMs } from "./aggregator";
 import type {
@@ -23,11 +23,33 @@ import type {
 	WorkflowGroupRow,
 	WorkflowPeriodStats,
 	WorkflowSessionRow,
+	WorkflowSkillRow,
+	WorkflowSkills,
 	WorkflowToolRow,
 } from "./shared-types";
+import { readSkillCatalog } from "./skill-catalog";
 
 const TOP_SESSIONS = 15;
 const TOP_TOOLS = 12;
+const SKILL_URI = /^skill:\/\/([^/:]+)(?:[/:]|$)/;
+
+/** Extract a skill name from a read target; bare `skill://` is the catalog listing. */
+export function skillNameFromTargetPath(target: string | null | undefined): string | null {
+	if (!target || target === "skill://") return null;
+	const uri = SKILL_URI.exec(target)?.[1];
+	if (uri) return uri;
+	// Disk reads count only inside this agent's own skill trees, and only a
+	// directory entry (name followed by `/`), never a loose file.
+	const agentDir = getAgentDir();
+	for (const catalog of ["skills", "managed-skills"]) {
+		const prefix = `${path.join(agentDir, catalog)}${path.sep}`;
+		if (!target.startsWith(prefix)) continue;
+		const rest = target.slice(prefix.length);
+		const slash = rest.indexOf("/");
+		if (slash > 0) return rest.slice(0, slash).split(":")[0] || null;
+	}
+	return null;
+}
 
 /** A bad `range`/`compare` request, reported to the client as HTTP 400. */
 export class WorkflowRequestError extends Error {}
@@ -164,6 +186,65 @@ function sliceRows(map: Map<string, Slice>): WorkflowGroupRow[] {
 		return row;
 	});
 	return rows.sort((a, b) => b.cost - a.cost || b.requests - a.requests || a.key.localeCompare(b.key));
+}
+
+interface SkillReadRow {
+	session_file: string;
+	target_path: string;
+	result_chars: number | null;
+}
+
+function buildSkillStats(db: Database, since: number, until: number): WorkflowSkills {
+	const rows = db
+		.query(
+			`SELECT session_file, target_path, result_chars
+			FROM tool_calls
+			WHERE tool_name = 'read' AND target_path IS NOT NULL
+				AND timestamp >= ?1 AND timestamp <= ?2`,
+		)
+		.all(since, until) as SkillReadRow[];
+	const grouped = new Map<
+		string,
+		{ sessions: Set<string>; reads: number; repeatReads: number; resultChars: number; seen: Map<string, number> }
+	>();
+	for (const row of rows) {
+		const skill = skillNameFromTargetPath(row.target_path);
+		if (!skill) continue;
+		let entry = grouped.get(skill);
+		if (!entry) {
+			entry = { sessions: new Set(), reads: 0, repeatReads: 0, resultChars: 0, seen: new Map() };
+			grouped.set(skill, entry);
+		}
+		entry.sessions.add(row.session_file);
+		entry.reads++;
+		const sessionReads = entry.seen.get(row.session_file) ?? 0;
+		if (sessionReads > 0) entry.repeatReads++;
+		entry.seen.set(row.session_file, sessionReads + 1);
+		entry.resultChars += row.result_chars ?? 0;
+	}
+	const bySkill: WorkflowSkillRow[] = [...grouped]
+		.map(([skill, value]) => ({
+			skill,
+			reads: value.reads,
+			sessions: value.sessions.size,
+			repeatReads: value.repeatReads,
+			resultChars: value.resultChars,
+			estimatedTokens: value.resultChars / 4,
+		}))
+		.sort((a, b) => b.resultChars - a.resultChars || b.reads - a.reads || a.skill.localeCompare(b.skill));
+	const distinctSessions = new Set<string>();
+	for (const value of grouped.values()) for (const session of value.sessions) distinctSessions.add(session);
+	const totals = bySkill.reduce(
+		(sum, row) => ({
+			reads: sum.reads + row.reads,
+			sessions: distinctSessions.size,
+			repeatReads: sum.repeatReads + row.repeatReads,
+			resultChars: sum.resultChars + row.resultChars,
+			estimatedTokens: sum.estimatedTokens + row.estimatedTokens,
+		}),
+		{ reads: 0, sessions: 0, repeatReads: 0, resultChars: 0, estimatedTokens: 0 },
+	);
+	return { ...totals, bySkill, catalog: { skills: [], descriptionChars: 0, snapshot: null, trend: [] } };
 }
 
 /**
@@ -393,6 +474,7 @@ export function buildWorkflowStats(
 				? toolNames.map(name => counts.get(name) ?? { tool: name, calls: 0, errors: 0 })
 				: toolRows.slice(0, TOP_TOOLS),
 		},
+		skills: buildSkillStats(db, since, until),
 		compactions,
 	};
 }
@@ -450,6 +532,9 @@ export async function getWorkflowStats(
 	const cached = cache.get(key);
 	if (cached && cached.db === db && now - cached.at < CACHE_TTL_MS) return cached.stats;
 	const stats = buildWorkflowDashboard(db, range, compare, now, getSessionsDir());
+	const catalog = await readSkillCatalog(db);
+	stats.skills.catalog = catalog;
+	if (stats.comparison) stats.comparison.stats.skills.catalog = catalog;
 	for (const [entryKey, entry] of cache) {
 		if (entry.db !== db || now - entry.at >= CACHE_TTL_MS) cache.delete(entryKey);
 	}

@@ -81,11 +81,40 @@ export function toSkillFrontmatter(name: string, description: string): string {
 	return `---\n${frontmatter}\n---\n`;
 }
 
+export interface ManagedSkillReferenceFile {
+	path: string;
+	content: string;
+}
+
 export interface WriteManagedSkillInput {
 	action: "create" | "update";
 	name: string;
 	description: string;
 	body: string;
+	files?: ManagedSkillReferenceFile[];
+}
+
+const REFERENCE_PATH_PATTERN = /^references\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}\.md$/;
+
+function validateReferenceFiles(files: ManagedSkillReferenceFile[] | undefined): ManagedSkillReferenceFile[] {
+	if (!files) return [];
+	const validated = files.map(file => {
+		if (!REFERENCE_PATH_PATTERN.test(file.path)) {
+			throw new Error(`Invalid managed skill reference path "${file.path}". Use references/<name>.md.`);
+		}
+		if (Buffer.byteLength(file.content, "utf8") > MAX_MANAGED_SKILL_BYTES) {
+			throw new Error(`Managed skill reference "${file.path}" exceeds the ${MAX_MANAGED_SKILL_BYTES}-byte limit.`);
+		}
+		return file;
+	});
+	if (new Set(validated.map(file => file.path)).size !== validated.length) {
+		throw new Error("Managed skill reference paths must be unique.");
+	}
+	return validated;
+}
+
+export function isManagedSkillOverBudget(contentBytes: number, description: string): boolean {
+	return contentBytes > 6_000 || description.length > 300;
 }
 
 /**
@@ -159,8 +188,84 @@ async function openManagedSkillFileForUpdate(name: string, file: string) {
 	}
 }
 
+/** Pre-flight: reject every unsafe reference target before any file is written. */
+async function assertReferenceFilesSafe(name: string, dir: string, files: ManagedSkillReferenceFile[]): Promise<void> {
+	if (files.length === 0) return;
+	const referencesDir = path.join(dir, "references");
+	const referencesStat = await fs.lstat(referencesDir).catch(err => {
+		if (isEnoent(err)) return null;
+		throw err;
+	});
+	if (referencesStat?.isSymbolicLink()) {
+		throw new Error(`Managed skill "${name}" references directory is a symlink; refusing to write.`);
+	}
+	if (referencesStat && !referencesStat.isDirectory()) {
+		throw new Error(`Managed skill "${name}" references path is not a directory; refusing to write.`);
+	}
+	for (const reference of files) {
+		const file = path.join(referencesDir, reference.path.slice("references/".length));
+		const fileStat = await fs.lstat(file).catch(err => {
+			if (isEnoent(err)) return null;
+			throw err;
+		});
+		if (fileStat?.isSymbolicLink()) {
+			throw new Error(`Managed skill "${name}" reference "${reference.path}" is a symlink; refusing to write.`);
+		}
+		if (fileStat && (!fileStat.isFile() || fileStat.nlink > 1)) {
+			throw new Error(`Managed skill "${name}" reference "${reference.path}" is not a safe regular file.`);
+		}
+	}
+}
+
+/** Write or remove the explicitly supplied flat reference files. */
+async function applyReferenceFiles(name: string, dir: string, files: ManagedSkillReferenceFile[]): Promise<void> {
+	if (files.length === 0) return;
+	const referencesDir = path.join(dir, "references");
+	const referencesStat = await fs.lstat(referencesDir).catch(err => {
+		if (isEnoent(err)) return null;
+		throw err;
+	});
+	if (referencesStat?.isSymbolicLink()) {
+		throw new Error(`Managed skill "${name}" references directory is a symlink; refusing to write.`);
+	}
+	await fs.mkdir(referencesDir, { recursive: true });
+	for (const reference of files) {
+		const file = path.join(referencesDir, reference.path.slice("references/".length));
+		const fileStat = await fs.lstat(file).catch(err => {
+			if (isEnoent(err)) return null;
+			throw err;
+		});
+		if (fileStat?.isSymbolicLink()) {
+			throw new Error(`Managed skill "${name}" reference "${reference.path}" is a symlink; refusing to write.`);
+		}
+		if (fileStat && (!fileStat.isFile() || fileStat.nlink > 1)) {
+			throw new Error(`Managed skill "${name}" reference "${reference.path}" is not a safe regular file.`);
+		}
+		if (!reference.content) {
+			if (fileStat) await fs.rm(file);
+			continue;
+		}
+		if (!fileStat) {
+			await fs.writeFile(file, reference.content, { flag: "wx" });
+			continue;
+		}
+		const handle = await fs.open(file, UPDATE_FILE_OPEN_FLAGS);
+		try {
+			const openStat = await handle.stat();
+			if (!openStat.isFile() || openStat.nlink > 1) {
+				throw new Error(`Managed skill "${name}" reference "${reference.path}" is not a safe regular file.`);
+			}
+			await handle.truncate(0);
+			await handle.writeFile(reference.content);
+		} finally {
+			await handle.close();
+		}
+	}
+}
+
 /** Create or update a managed `SKILL.md`. Returns the resolved file path. */
-export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<{ path: string }> {
+export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<{ path: string; overBudget: boolean }> {
+	const referenceFiles = validateReferenceFiles(input.files);
 	const name = sanitizeSkillName(input.name);
 	const description = sanitizeManagedDescription(input.description);
 	const body = input.body.trim();
@@ -174,9 +279,10 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 		throw new Error(`Managed skill "${name}" needs a non-empty body.`);
 	}
 	const content = `${toSkillFrontmatter(name, description)}\n${body}\n`;
+	const bytes = Buffer.byteLength(content, "utf8");
+	const overBudget = isManagedSkillOverBudget(bytes, description);
 	// Cap the UTF-8 byte size of the FINAL file (body + description + frontmatter),
 	// not the UTF-16 code-unit length of the body alone.
-	const bytes = Buffer.byteLength(content, "utf8");
 	if (bytes > MAX_MANAGED_SKILL_BYTES) {
 		throw new Error(
 			`Managed skill is ${bytes} bytes; the limit is ${MAX_MANAGED_SKILL_BYTES}. Trim the body or description.`,
@@ -199,7 +305,19 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 			);
 		}
 		if (input.action === "create") {
+			await assertReferenceFilesSafe(name, dir, referenceFiles);
+			if (
+				await fs.lstat(file).then(
+					() => true,
+					err => (isEnoent(err) ? false : Promise.reject(err)),
+				)
+			) {
+				throw new Error(`Managed skill "${name}" already exists. Use action "update" to change it.`);
+			}
 			await fs.mkdir(dir, { recursive: true });
+			// References first: a failed reference write must not leave a SKILL.md
+			// that points at content which never landed.
+			await applyReferenceFiles(name, dir, referenceFiles);
 			// O_CREAT|O_EXCL ("wx"): atomic create that fails if the file already
 			// exists (closing the check-then-write race) and refuses a symlinked SKILL.md.
 			try {
@@ -210,7 +328,7 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 				}
 				throw err;
 			}
-			return { path: file };
+			return { path: file, overBudget };
 		}
 		// update: the file must already exist, be a plain managed file, and must
 		// not share an inode with a user-authored file via hard link. Open the
@@ -231,12 +349,16 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 		try {
 			const openStat = await handle.stat();
 			assertManagedSkillFileSafeForUpdate(name, openStat);
+			// Validate and write references before truncating SKILL.md so a failure
+			// leaves the previous SKILL.md intact.
+			await assertReferenceFilesSafe(name, dir, referenceFiles);
+			await applyReferenceFiles(name, dir, referenceFiles);
 			await handle.truncate(0);
 			await handle.writeFile(content);
 		} finally {
 			await handle.close();
 		}
-		return { path: file };
+		return { path: file, overBudget };
 	});
 }
 

@@ -2691,6 +2691,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				activeToolNames.add(name);
 			}
 		};
+		let requestManagedSkillRestructure: ((name: string) => void) | undefined;
 		const toolSession: ToolSession = {
 			get cwd() {
 				return sessionManager.getCwd();
@@ -2745,6 +2746,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return session?.skills ?? skills;
 			},
 			refreshSkills: () => session.reloadSkills(),
+			onManagedSkillRestructure: name => requestManagedSkillRestructure?.(name),
 			skillRediscoveryHost: () => session.skillRediscoveryHost(),
 			rules: allRules,
 			activeRules: [...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()],
@@ -6411,11 +6413,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				void logger.time("startMemoryStartupTask", startMemoryBackend);
 			}
 			if (taskDepth === 0) {
-				new AutoLearnController({
+				const autolearn = new AutoLearnController({
 					session,
 					settings,
 					capture: content => session.runAutolearnCapture(signal => runAutoLearnCapture(content, signal)),
 				});
+				requestManagedSkillRestructure = name => autolearn.requestRestructure(name);
 			}
 		}
 

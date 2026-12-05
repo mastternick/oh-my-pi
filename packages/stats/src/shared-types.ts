@@ -1269,6 +1269,46 @@ export interface WorkflowToolRow {
 	errors: number;
 }
 
+export interface WorkflowSkillRow {
+	skill: string;
+	reads: number;
+	sessions: number;
+	repeatReads: number;
+	resultChars: number;
+	/** Approximation only: result characters divided by four. */
+	estimatedTokens: number;
+}
+
+export interface WorkflowSkillCatalogRow {
+	skill: string;
+	skillBytes: number;
+	referenceBytes: number;
+	descriptionChars: number;
+}
+
+export interface WorkflowSkillSnapshot {
+	day: string;
+	skillBytes: number;
+	referenceBytes: number;
+	descriptionChars: number;
+	skills: number;
+}
+
+export interface WorkflowSkills {
+	reads: number;
+	sessions: number;
+	repeatReads: number;
+	resultChars: number;
+	estimatedTokens: number;
+	bySkill: WorkflowSkillRow[];
+	catalog: {
+		skills: WorkflowSkillCatalogRow[];
+		descriptionChars: number;
+		snapshot: WorkflowSkillSnapshot | null;
+		trend: WorkflowSkillSnapshot[];
+	};
+}
+
 export interface WorkflowCompactionStats {
 	count: number;
 	meanTokensBefore: number;
@@ -1309,6 +1349,7 @@ export interface WorkflowPeriodStats {
 	/** Costliest top-level sessions first. */
 	topSessions: WorkflowSessionRow[];
 	tools: { calls: number; errors: number; waitCalls: number; byTool: WorkflowToolRow[] };
+	skills: WorkflowSkills;
 	/** `null` when no snapcompact compaction landed in the window. */
 	compactions: WorkflowCompactionStats | null;
 }

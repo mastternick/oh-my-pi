@@ -185,6 +185,26 @@ describe("malformed session entries", () => {
 		await initDb();
 		expect(insertToolCalls(result.toolCalls)).toBe(1);
 	});
+
+	it("captures read target paths for skill attribution", async () => {
+		const file = await writeSession([
+			assistantEntry("a1", {
+				content: [
+					{
+						type: "toolCall",
+						id: "read-1",
+						name: "read",
+						arguments: { path: "skill://omp-config-change-mechanics" },
+					},
+					{ type: "toolCall", id: "bash-1", name: "bash", arguments: { path: "not-a-skill-target" } },
+				],
+				usage: USAGE,
+				timestamp: 1752000000000,
+			}),
+		]);
+		const result = await parseSessionFile(file);
+		expect(result.toolCalls.map(call => call.targetPath)).toEqual(["skill://omp-config-change-mechanics", null]);
+	});
 });
 
 // Thursday 02:00 UTC, inside DeepSeek's weekday [01:00, 04:00) peak window.

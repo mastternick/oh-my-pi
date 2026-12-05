@@ -17,7 +17,7 @@ import {
 	WorkflowRequestError,
 } from "@oh-my-pi/omp-stats/workflow-aggregator";
 import { parseTimeRange } from "@oh-my-pi/omp-stats/aggregator";
-import { getSessionsDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getSessionsDir } from "@oh-my-pi/pi-utils";
 import * as path from "node:path";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
@@ -71,7 +71,15 @@ function message(row: Row): MessageStats {
 	};
 }
 
-function tool(file: string, entry: string, id: string, name: string, ageDays: number, isError = false): ToolCallStats {
+function tool(
+	file: string,
+	entry: string,
+	id: string,
+	name: string,
+	ageDays: number,
+	isError = false,
+	targetPath?: string,
+): ToolCallStats {
 	return {
 		sessionFile: file,
 		entryId: entry,
@@ -83,6 +91,7 @@ function tool(file: string, entry: string, id: string, name: string, ageDays: nu
 		timestamp: NOW - ageDays * DAY_MS,
 		agentType: "main",
 		callsInTurn: 1,
+		targetPath,
 		argsChars: 10,
 		resultChars: 20,
 		isError,
@@ -478,5 +487,43 @@ describe("workflow aggregation", () => {
 		expect(prev?.byTool.map(row => row.tool)).toEqual(current);
 		expect(prev?.byTool.every(row => row.calls === 1)).toBe(true);
 		expect(prev?.calls).toBe(12 * 50 + 12);
+	});
+	it("groups skill reads and counts repeats within each session", async () => {
+		await initDb();
+		const db = currentDb();
+		if (!db) throw new Error("db not open");
+		const fileA = path.join(getSessionsDir(), "--skill--", "a.jsonl");
+		const fileB = path.join(getSessionsDir(), "--skill--", "b.jsonl");
+		insertToolCalls([
+			tool(fileA, "s1", "skill-1", "read", 1, false, "skill://omp-config-change-mechanics"),
+			tool(fileA, "s2", "skill-2", "read", 1, false, "skill://omp-config-change-mechanics/references/config.md"),
+			tool(fileA, "s3", "skill-3", "read", 1, false, "skill://other-skill"),
+			tool(
+				fileB,
+				"s4",
+				"skill-4",
+				"read",
+				1,
+				false,
+				path.join(getAgentDir(), "managed-skills", "omp-config-change-mechanics", "SKILL.md"),
+			),
+			tool(fileA, "s5", "skill-5", "read", 1, false, "skill://"),
+			tool(fileA, "s6", "skill-6", "read", 1, false, "skill://other-skill:1-50"),
+			tool(fileA, "s7", "skill-7", "read", 1, false, path.join(getAgentDir(), "skills", "README.md")),
+			tool(fileA, "s8", "skill-8", "read", 1, false, "/home/user/DEV/other/skills/foreign/SKILL.md"),
+		]);
+		const stats = buildWorkflowStats(db, NOW - 7 * DAY_MS, NOW, getSessionsDir());
+		expect(stats.skills.bySkill).toEqual([
+			{
+				skill: "omp-config-change-mechanics",
+				reads: 3,
+				sessions: 2,
+				repeatReads: 1,
+				resultChars: 60,
+				estimatedTokens: 15,
+			},
+			{ skill: "other-skill", reads: 2, sessions: 1, repeatReads: 1, resultChars: 40, estimatedTokens: 10 },
+		]);
+		expect(stats.skills.sessions).toBe(2);
 	});
 });

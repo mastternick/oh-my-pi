@@ -255,6 +255,149 @@ describe("managed-skills primitives", () => {
 		});
 	});
 
+	describe("writeManagedSkill references", () => {
+		const refFile = (name: string, rel: string) => path.join(path.dirname(skillFile(name)), rel);
+
+		it("creates, updates, preserves and deletes references", async () => {
+			await writeManagedSkill({
+				action: "create",
+				name: "refs",
+				description: "d",
+				body: "b",
+				files: [
+					{ path: "references/a.md", content: "A" },
+					{ path: "references/b.md", content: "B" },
+				],
+			});
+			expect(await Bun.file(refFile("refs", "references/a.md")).text()).toBe("A");
+			await writeManagedSkill({
+				action: "update",
+				name: "refs",
+				description: "d",
+				body: "b2",
+				files: [{ path: "references/a.md", content: "A2" }],
+			});
+			expect(await Bun.file(refFile("refs", "references/a.md")).text()).toBe("A2");
+			expect(await Bun.file(refFile("refs", "references/b.md")).text()).toBe("B");
+			await writeManagedSkill({
+				action: "update",
+				name: "refs",
+				description: "d",
+				body: "b3",
+				files: [{ path: "references/b.md", content: "" }],
+			});
+			expect(await Bun.file(refFile("refs", "references/b.md")).exists()).toBe(false);
+			expect(await Bun.file(refFile("refs", "references/a.md")).exists()).toBe(true);
+		});
+
+		it("rejects traversal and non-flat reference paths", async () => {
+			for (const bad of ["references/../x.md", "../x.md", "references/sub/x.md", "/etc/x.md", "references/x.txt"]) {
+				await expect(
+					writeManagedSkill({
+						action: "create",
+						name: "trav",
+						description: "d",
+						body: "b",
+						files: [{ path: bad, content: "x" }],
+					}),
+				).rejects.toThrow(/reference path/);
+			}
+			expect(await Bun.file(skillFile("trav")).exists()).toBe(false);
+		});
+
+		it("refuses a symlinked references dir and a symlinked reference file", async () => {
+			await writeManagedSkill({ action: "create", name: "sym", description: "d", body: "b" });
+			const outside = await fs.mkdtemp(path.join(os.tmpdir(), "outside-"));
+			const dir = path.dirname(skillFile("sym"));
+			await fs.symlink(outside, path.join(dir, "references"));
+			await expect(
+				writeManagedSkill({
+					action: "update",
+					name: "sym",
+					description: "d",
+					body: "b",
+					files: [{ path: "references/a.md", content: "x" }],
+				}),
+			).rejects.toThrow(/symlink/);
+			await fs.rm(path.join(dir, "references"));
+			await fs.mkdir(path.join(dir, "references"));
+			await fs.writeFile(path.join(outside, "t.md"), "orig");
+			await fs.symlink(path.join(outside, "t.md"), path.join(dir, "references", "a.md"));
+			await expect(
+				writeManagedSkill({
+					action: "update",
+					name: "sym",
+					description: "d",
+					body: "b",
+					files: [{ path: "references/a.md", content: "x" }],
+				}),
+			).rejects.toThrow(/symlink/);
+			expect(await Bun.file(path.join(outside, "t.md")).text()).toBe("orig");
+			await fs.rm(outside, { recursive: true, force: true });
+		});
+
+		it("refuses a hardlinked reference and leaves SKILL.md and other references untouched", async () => {
+			await writeManagedSkill({ action: "create", name: "hard", description: "d", body: "ORIGINAL" });
+			const dir = path.dirname(skillFile("hard"));
+			const outside = await fs.mkdtemp(path.join(os.tmpdir(), "outside-"));
+			await fs.mkdir(path.join(dir, "references"));
+			await fs.writeFile(path.join(outside, "t.md"), "orig");
+			await fs.link(path.join(outside, "t.md"), path.join(dir, "references", "b.md"));
+			await expect(
+				writeManagedSkill({
+					action: "update",
+					name: "hard",
+					description: "d",
+					body: "REWRITTEN",
+					files: [
+						{ path: "references/a.md", content: "A" },
+						{ path: "references/b.md", content: "B" },
+					],
+				}),
+			).rejects.toThrow(/safe regular file/);
+			expect(await Bun.file(skillFile("hard")).text()).toContain("ORIGINAL");
+			expect(await Bun.file(path.join(dir, "references", "a.md")).exists()).toBe(false);
+			expect(await Bun.file(path.join(outside, "t.md")).text()).toBe("orig");
+			await fs.rm(outside, { recursive: true, force: true });
+		});
+
+		it("does not create SKILL.md when a reference is unsafe on create", async () => {
+			const dir = path.join(getManagedSkillsDir(), "newone");
+			await fs.mkdir(dir, { recursive: true });
+			await fs.writeFile(path.join(dir, "references"), "not a dir");
+			await expect(
+				writeManagedSkill({
+					action: "create",
+					name: "newone",
+					description: "d",
+					body: "b",
+					files: [{ path: "references/a.md", content: "A" }],
+				}),
+			).rejects.toThrow(/not a directory/);
+			expect(await Bun.file(skillFile("newone")).exists()).toBe(false);
+		});
+
+		it("reports overBudget past 6000 bytes or 300 description chars, but still writes", async () => {
+			const ok = await writeManagedSkill({ action: "create", name: "small", description: "d", body: "b" });
+			expect(ok.overBudget).toBe(false);
+			const big = await writeManagedSkill({
+				action: "create",
+				name: "bigger",
+				description: "d",
+				body: "a".repeat(6_100),
+			});
+			expect(big.overBudget).toBe(true);
+			expect(await Bun.file(skillFile("bigger")).exists()).toBe(true);
+			const longDesc = await writeManagedSkill({
+				action: "create",
+				name: "longdesc",
+				description: "x".repeat(301),
+				body: "b",
+			});
+			expect(longDesc.overBudget).toBe(true);
+		});
+	});
+
 	describe("deleteManagedSkill", () => {
 		it("removes an existing skill and throws for a missing one", async () => {
 			await writeManagedSkill({ action: "create", name: "gone", description: "d", body: "b" });

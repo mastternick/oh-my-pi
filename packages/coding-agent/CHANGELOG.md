@@ -4,6 +4,7 @@
 
 ### Added
 
+- `manage_skill` accepts `files` (`references/<name>.md`, flat, 64KB each; empty content deletes; unspecified references are kept). A managed skill over the compact budget (SKILL.md >6,000 bytes or description >300 chars) is still saved and returns `restructure_required`, and autolearn schedules exactly one automatic restructure follow-up turn per skill per session; the autolearn guidance now asks for compact skills with details in references.
 - At a terminal boundary a `strict` advisor that holds unreviewed turns now gets one forced final review when the run used a mutating tool (`edit`, `write`, `ast_edit`, `bash`, `eval`) and the boundary is off its `reviewInterval`; read-only runs and boundaries already on the interval pay no extra review.
 - A review an awaited advisor never delivered during the terminal-boundary wait (quota-exhausted, halted, or its batch dropped after failed retries) is shown as a visible `review NOT_RUN (<advisor>: <reason>)` advisor card. It is never read as approval and never wakes the primary for a continuation.
 - Advisor configuration shows resolved `@`-imported instructions with a file link, and `f` edits the referenced file.

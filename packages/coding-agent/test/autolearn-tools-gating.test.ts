@@ -143,6 +143,21 @@ describe("manage_skill execute", () => {
 		expect(await Bun.file(file).exists()).toBe(false);
 	});
 
+	it("reports restructure_required with the sanitized name to the restructure hook", async () => {
+		const seen: string[] = [];
+		const hooked = new ManageSkillTool(undefined, name => seen.push(name));
+		const result = await hooked.execute("r1", {
+			action: "create",
+			name: " Big-Skill ",
+			description: "When to big.",
+			body: "x".repeat(7000),
+		});
+		expect(result.details).toMatchObject({ overBudget: true, restructure_required: true });
+		expect(seen).toEqual(["big-skill"]);
+		await hooked.execute("r2", { action: "create", name: "small-one", description: "d", body: "b" });
+		expect(seen).toEqual(["big-skill"]);
+	});
+
 	it("rejects create without a body and delete of a missing skill", async () => {
 		await expect(tool().execute("3", { action: "create", name: "nobody", description: "d" })).rejects.toThrow(
 			/requires/,
@@ -156,6 +171,10 @@ describe("manage_skill execute", () => {
 		expect(schema({ action: "update", name: "x", description: "d" }) instanceof type.errors).toBe(true);
 		expect(schema({ action: "create", name: "x", description: "d", body: "b" }) instanceof type.errors).toBe(false);
 		expect(schema({ action: "delete", name: "x" }) instanceof type.errors).toBe(false);
+		expect(
+			schema({ action: "delete", name: "x", files: [{ path: "references/a.md", content: "" }] }) instanceof
+				type.errors,
+		).toBe(true);
 	});
 
 	it("refuses to create a managed skill an authored skill of the same name would shadow", async () => {

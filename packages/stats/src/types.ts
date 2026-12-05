@@ -249,6 +249,8 @@ export interface ToolCallStats {
 	timestamp: number;
 	/** Which agent produced the call */
 	agentType: AgentType;
+	/** Normalized read target, used to attribute skill:// reads. */
+	targetPath?: string | null;
 	/** Total tool calls in the same assistant turn (>= 1) */
 	callsInTurn: number;
 	/** Serialized argument characters */

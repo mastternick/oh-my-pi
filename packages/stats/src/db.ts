@@ -109,11 +109,10 @@ const USER_MESSAGE_LINKS_REPAIR_KEY = "user_message_links_v2";
 const PRIORITY_PREMIUM_REQUESTS_BACKFILL_KEY = "premium_requests_priority_v2";
 const AGENT_TYPE_BACKFILL_KEY = "agent_type_v1";
 const FORK_DEDUPE_KEY = "fork_dedupe_v1";
-// v2: tool-name sanitization at ingest (see `sanitizeToolName` in parser.ts)
-// collapses provider-side garbage names; a full re-parse replaces the polluted
-// rows already stored in existing databases.
-// v3: reclassify synthetic non-executions so historical tool error rates are corrected.
-const TOOL_CALLS_BACKFILL_KEY = "tool_calls_v3";
+// v4: capture read tool target paths for per-skill workflow metrics. The
+// sentinel resets tool_calls and file_offsets once; the next sync re-parses
+// existing session files; message rows are upserted again with the same values.
+const TOOL_CALLS_BACKFILL_KEY = "tool_calls_v4";
 // Older ingests dropped `Usage.orchestration` (never a stored column) when
 // pricing, so subscription models billed on orchestration tokens — multi-agent
 // Grok most notably — were priced from conversation buckets alone and could not
@@ -305,6 +304,7 @@ export async function initDb(): Promise<Database> {
 			agent_type TEXT NOT NULL DEFAULT 'main',
 			calls_in_turn INTEGER NOT NULL DEFAULT 1,
 			args_chars INTEGER NOT NULL DEFAULT 0,
+			target_path TEXT,
 			result_chars INTEGER,
 			is_error INTEGER,
 			UNIQUE(session_file, tool_call_id)
@@ -416,6 +416,14 @@ export async function initDb(): Promise<Database> {
 			PRIMARY KEY (session_file, entry_id)
 		) WITHOUT ROWID;
 		CREATE INDEX IF NOT EXISTS idx_snapcompact_compactions_entry ON snapcompact_compactions(entry_id, timestamp);
+		-- Daily read-only catalog size snapshots for the workflow Skills panel.
+		CREATE TABLE IF NOT EXISTS skill_size_snapshots (
+			day TEXT PRIMARY KEY,
+			skill_bytes INTEGER NOT NULL,
+			reference_bytes INTEGER NOT NULL,
+			description_chars INTEGER NOT NULL,
+			skills INTEGER NOT NULL
+		);
 	`);
 
 	const offsetColumns = db.query("PRAGMA table_info(file_offsets)").all() as { name: string }[];
@@ -458,6 +466,10 @@ export async function initDb(): Promise<Database> {
 	// Filled for existing rows by the `spotlight_v5_arg_tokens` re-parse; until then no generic rerun is detected.
 	if (!spotlightCallColumns.some(column => column.name === "arg_tokens")) {
 		db.run("ALTER TABLE spotlight_calls ADD COLUMN arg_tokens TEXT");
+	}
+	const toolCallColumns = db.query("PRAGMA table_info(tool_calls)").all() as { name: string }[];
+	if (!toolCallColumns.some(column => column.name === "target_path")) {
+		db.run("ALTER TABLE tool_calls ADD COLUMN target_path TEXT");
 	}
 	const messageColumns = db.query("PRAGMA table_info(messages)").all() as { name: string }[];
 	if (!messageColumns.some(column => column.name === "premium_requests")) {
@@ -1945,6 +1957,7 @@ export function insertToolCalls(calls: Iterable<ToolCallStats>): number {
 			"agent_type",
 			"calls_in_turn",
 			"args_chars",
+			"target_path",
 			"result_chars",
 			"is_error",
 		],
@@ -1967,6 +1980,7 @@ export function insertToolCalls(calls: Iterable<ToolCallStats>): number {
 					c.agentType,
 					c.callsInTurn,
 					c.argsChars,
+					c.targetPath ?? null,
 					c.resultChars ?? null,
 					c.isError === undefined ? null : c.isError ? 1 : 0,
 				],
